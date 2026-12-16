@@ -1,6 +1,8 @@
 use crate::components::ui::Toggler;
 use crate::utils::delay;
+use crate::libs::safe_mode;
 use crate::utils::log_buffer;
+use crate::utils::log_file;
 use dioxus::prelude::*;
 
 /// How often the viewer checks whether new lines arrived. Fast enough to read
@@ -9,12 +11,17 @@ const POLL_INTERVAL_MS: u64 = 250;
 
 #[component]
 pub fn DebugLogViewer() -> Element {
+    // Read at render time, never inside a memo: the language memo this reads is
+    // what re-renders the viewer when the language changes.
+    let strings = crate::i18n::use_strings();
+
     // The rendered tail. Replaced wholesale per refresh, never appended to
     // per line, so a burst of output costs one re-render rather than one per
     // line.
     let mut lines = use_signal(|| log_buffer::recent(log_buffer::VIEWER_LINES));
     let mut verbose = use_signal(log_buffer::verbose_enabled);
     let mut export_status = use_signal(|| None::<Result<String, String>>);
+    let mut safe_mode_status = use_signal(|| None::<Result<(), String>>);
 
     // Live tail. Mounted only while the section is open (see module docs).
     use_future(move || async move {
@@ -32,7 +39,7 @@ pub fn DebugLogViewer() -> Element {
     rsx! {
       div { class: "space-y-4",
         p { class: "text-sm text-base-content/70",
-          "Recent activity from the app, kept in memory only. Installed builds have no console, so this is where log lines go. Nothing is written to disk and nothing leaves your device unless you press Export."
+          "{strings.chrome.debug_log_blurb}"
         }
 
         // The terminal-style tail.
@@ -49,7 +56,7 @@ pub fn DebugLogViewer() -> Element {
           style: "display: flex; flex-direction: column-reverse; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;",
           div {
             if lines().is_empty() {
-              div { class: "opacity-60", "No log lines captured yet." }
+              div { class: "opacity-60", "{strings.chrome.no_log_lines}" }
             }
             for line in lines() {
               div { class: "whitespace-pre-wrap break-all leading-relaxed", "{line}" }
@@ -75,10 +82,10 @@ pub fn DebugLogViewer() -> Element {
                     }
                 }
             },
-            "Export logs"
+            "{strings.chrome.export_logs}"
           }
           div { class: "text-xs text-base-content/60",
-            "{lines().len()} shown, {log_buffer::len()} kept"
+            "{crate::i18n::fill(strings.chrome.log_counts, &[&lines().len(), &log_buffer::len()])}"
           }
         }
 
@@ -88,26 +95,68 @@ pub fn DebugLogViewer() -> Element {
               Ok(path) => rsx! {
                 div { class: "alert alert-success alert-soft text-xs",
                   div {
-                    p { "Log file saved." }
+                    p { "{strings.chrome.log_saved}" }
                     p { class: "break-all opacity-80", "{path}" }
                   }
                 }
               },
               Err(message) => rsx! {
                 div { class: "alert alert-error alert-soft text-xs",
-                  "Could not save the log file: {message}"
+                  "{crate::i18n::fill(strings.chrome.log_save_failed, &[&message])}"
                 }
               },
           }
         }
 
+        // Where the log files are, for a window too broken to open this page.
+        if let Some(dir) = log_file::dir() {
+          div { class: "pt-2 border-t border-base-300 space-y-2",
+            p { class: "text-xs text-base-content/70",
+              "{crate::i18n::fill(strings.chrome.log_files_blurb, &[&log_file::KEPT_RUNS])}"
+            }
+            p { class: "text-xs break-all opacity-80", "{dir.display()}" }
+            button {
+              class: "btn btn-soft btn-sm",
+              onclick: move |_| {
+                  if let Err(e) = crate::utils::path::open_path(&dir.display().to_string()) {
+                      crate::always_eprint!("⚠️ Could not open the log folder: {}", e);
+                  }
+              },
+              "{strings.chrome.open_log_folder}"
+            }
+          }
+        }
+
+        // Safe mode, and the way out of it when an earlier run turned it on.
+        if let Some(cause) = safe_mode::active() {
+          div { class: "alert alert-warning alert-soft text-xs flex flex-col items-start gap-2",
+            p { "{strings.chrome.safe_mode_on}" }
+            if matches!(cause, safe_mode::Cause::Remembered(_)) {
+              match safe_mode_status() {
+                  None => rsx! {
+                    button {
+                      class: "btn btn-soft btn-sm",
+                      onclick: move |_| {
+                          safe_mode_status.set(Some(safe_mode::forget().map_err(|e| e.to_string())));
+                      },
+                      "{strings.chrome.safe_mode_turn_off}"
+                    }
+                  },
+                  Some(Ok(())) => rsx! {
+                    p { "{strings.chrome.safe_mode_turned_off}" }
+                  },
+                  Some(Err(message)) => rsx! {
+                    p { "{crate::i18n::fill(strings.chrome.safe_mode_turn_off_failed, &[&message])}" }
+                  },
+              }
+            }
+          }
+        }
+
         div { class: "pt-2 border-t border-base-300",
           Toggler {
-            title: "Verbose logging".to_string(),
-            description: Some(
-                "Adds per-keystroke timing lines, useful for latency reports. Key identities are always masked. Resets to off every time the app starts."
-                    .to_string(),
-            ),
+            title: strings.chrome.verbose_logging.to_string(),
+            description: Some(strings.chrome.verbose_logging_description.to_string()),
             checked: verbose(),
             on_change: move |new_value: bool| {
                 verbose.set(new_value);

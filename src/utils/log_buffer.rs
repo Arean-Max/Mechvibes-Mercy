@@ -10,9 +10,9 @@
 //!
 //! # Rules this module enforces
 //!
-//! - **Nothing is written to disk** until the user presses Export. The buffer
-//!   is memory-only and fixed size, so an app left running for a week costs
-//!   the same as one just launched.
+//! - **The buffer is fixed size**, so an app left running for a week costs
+//!   the same as one just launched. Every line is also copied to this run's
+//!   log file (`log_file`), which is size-capped the same way.
 //! - **No key identities, ever.** Verbose mode routes per-keystroke timing
 //!   lines here with the key masked (see [`mask_key_identities`]). Timing is
 //!   what latency reports need; which key was struck is not, and a log the
@@ -100,7 +100,11 @@ pub fn push(line: &str) {
         if buffer.len() >= CAPACITY {
             buffer.pop_front();
         }
-        buffer.push_back(format!("{} {}", timestamp_now(), part.trim_end_matches('\r')));
+        let entry = format!("{} {}", timestamp_now(), part.trim_end_matches('\r'));
+        // The same line goes to this run's log file, which is how a log
+        // reaches a bug report when the window is too broken to open Settings.
+        crate::utils::log_file::send(&entry);
+        buffer.push_back(entry);
     }
 
     drop(buffer);
@@ -289,7 +293,7 @@ fn mask_name_in_paths(line: &str, user: &str) -> String {
 /// carries the context that would otherwise have to be asked for.
 pub fn export_header() -> String {
     format!(
-        "MechvibesDX log export\n\
+        "Mechvibes log export\n\
          App version: {}\n\
          OS: {} ({})\n\
          Exported at: {}\n\
@@ -635,7 +639,7 @@ mod tests {
         let contents = export_contents();
 
         // Header: the context a bug report would otherwise have to ask for.
-        assert!(contents.contains("MechvibesDX log export"), "{}", contents);
+        assert!(contents.contains("Mechvibes log export"), "{}", contents);
         assert!(
             contents.contains(&format!("App version: {}", crate::utils::constants::APP_VERSION)),
             "{}",
@@ -676,7 +680,7 @@ mod tests {
             return; // No usable name here; nothing to assert.
         };
 
-        push(&format!(r"soundpack_dir: C:\Users\{}\AppData\Local\MechvibesDX", user));
+        push(&format!(r"soundpack_dir: C:\Users\{}\AppData\Local\Mechvibes", user));
         push(&format!("config: /home/{}/.config/mechvibes/config.json", user));
 
         let contents = export_contents();
@@ -688,7 +692,7 @@ mod tests {
         );
         assert!(contents.contains("[username]"), "{}", contents);
         // The rest of the path is the diagnostic part and has to survive.
-        assert!(contents.contains(r"\AppData\Local\MechvibesDX"), "{}", contents);
+        assert!(contents.contains(r"\AppData\Local\Mechvibes"), "{}", contents);
         assert!(contents.contains("/.config/mechvibes/config.json"), "{}", contents);
     }
 
@@ -880,8 +884,23 @@ mod tests {
         set_verbose(false);
     }
 
+    /// Whether any line in the buffer carries `marker`.
+    fn buffer_mentions(marker: &str) -> bool {
+        snapshot()
+            .iter()
+            .any(|line| line.contains(marker))
+    }
+
     /// And the other direction: once off, further recorded points must not
     /// reach the buffer at all.
+    ///
+    /// Measured by this test's own pack name, never by `generation()`: the
+    /// counter is bumped by every push in the process, and while this test
+    /// waits for the writer, tests in other modules keep logging through
+    /// `always_print!` (theme saves, image sweeps and the like) without
+    /// holding `buffer_test_guard`. The buffer is cleared just before the
+    /// disabled phase and every push adds at least one line, so the trace
+    /// writer moving the generation would leave a line with the marker here.
     #[test]
     fn turning_verbose_off_stops_the_flow() {
         use crate::libs::trace::{ Point, record };
@@ -889,54 +908,63 @@ mod tests {
         let _guard = super::buffer_test_guard();
         reset();
 
-        set_verbose(true);
-        record(Point::PackLoad, "somepack", 12.0);
+        let marker = "verbose-off-flow-pack";
 
-        // Let the writer drain whatever the enabled phase produced.
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        set_verbose(true);
+        record(Point::PackLoad, marker, 12.0);
+
+        // Wait for the enabled phase's line to actually land rather than for
+        // a fixed time. That proves the producer is live, so the silence
+        // checked below means something, and it guarantees the writer has
+        // finished that push before the buffer is cleared.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !buffer_mentions(marker) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            buffer_mentions(marker),
+            "with verbose on, a recorded point must reach the buffer: {:?}",
+            snapshot()
+        );
 
         set_verbose(false);
         // Clear everything the enabled phase left, including the toggle's own
         // "verbose OFF" line, so what follows is measured from empty.
         buffer().lock().unwrap().clear();
-        let generation_before = generation();
 
         for _ in 0..200 {
-            record(Point::PackLoad, "somepack", 12.0);
+            record(Point::PackLoad, marker, 12.0);
         }
+        // Give the writer time to deliver anything that did get through.
         std::thread::sleep(std::time::Duration::from_millis(300));
 
-        // This test's own trace lines, not the whole buffer: it is
-        // process-wide and another module's test can log into it here.
         assert!(
-            !snapshot().iter().any(|line| line.contains("somepack")),
-            "verbose off must capture nothing: {:?}",
+            !buffer_mentions(marker),
+            "verbose off must capture nothing, or an idle app would move the generation: {:?}",
             snapshot()
         );
-        assert_eq!(generation_before, generation(), "an idle app must not move the generation");
     }
 
     /// The same promise, checked behaviorally: pushing input-shaped verbose
     /// lines while verbose is off must leave the buffer untouched.
+    ///
+    /// Like the test above, this looks for its own lines rather than comparing
+    /// `generation()`, which other modules' tests move whenever they log. The
+    /// masking keeps the timing field, so any push through the verbose door
+    /// would leave a `total=2.0ms` line in the freshly cleared buffer.
     #[test]
     fn typing_with_verbose_off_produces_no_pushes() {
         let _guard = super::buffer_test_guard();
         reset();
 
-        let generation_before = generation();
         for _ in 0..500 {
             push_verbose("🔬 TRACE key=KeyA total=2.0ms");
         }
 
         assert!(
-            !snapshot().iter().any(|line| line.contains("total=2.0ms")),
-            "verbose off must capture nothing: {:?}",
+            !buffer_mentions("total=2.0ms"),
+            "verbose off must capture nothing, or the viewer would redraw for nothing: {:?}",
             snapshot()
-        );
-        assert_eq!(
-            generation(),
-            generation_before,
-            "an idle app must not move the generation, or the viewer would redraw for nothing"
         );
     }
 
@@ -1004,8 +1032,8 @@ mod tests {
         reset();
 
         push("🐛 Debug logging enabled");
-        push("🚀 Initializing MechvibesDX...");
-        push("📂 App root (from exe): D:\\mechvibes-dx\\target\\release");
+        push("🚀 Initializing Mechvibes...");
+        push("📂 App root (from exe): D:\\mechvibes\\target\\release");
         push("🎧 Audio engine thread started");
         push("🎮 Starting Raw Input worker process...");
         VERBOSE.store(true, Ordering::Relaxed);
@@ -1029,7 +1057,7 @@ mod tests {
         let path = export_to_file().expect("export must succeed");
         let written = std::fs::read_to_string(&path).expect("exported file must be readable");
 
-        assert!(written.contains("MechvibesDX log export"));
+        assert!(written.contains("Mechvibes log export"));
         assert!(written.contains("a line that must survive the round trip"));
 
         let _ = std::fs::remove_file(&path);

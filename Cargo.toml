@@ -4,8 +4,17 @@ version = "0.8.3"
 authors = ["Arean-max <arean-max@users.noreply.github.com>"]
 edition = "2024"
 rust-version = "1.88"
+default-run = "mercy"
 description = "Ultra-low latency mechanical keyboard sound simulator with customizable soundpacks"
 license = "MIT"
+
+[[bin]]
+name = "mercy"
+path = "src/main.rs"
+
+[[bin]]
+name = "pack-convert"
+path = "src/bin/pack_convert.rs"
 
 [dependencies]
 base64 = "0.22"
@@ -45,16 +54,65 @@ zip = "2.2.0"
 device_query = "4.0.1"
 directories = "6.0.0"
 sha2 = "0.11.0"
+# Reads the preferred UI language from the OS (Windows, macOS, Unix). The app
+# cannot rely on the POSIX environment alone: an app started from the Windows
+# desktop or from Finder inherits no `LANG` at all.
+sys-locale = "0.3"
+# Turns a `file://` URL from a Linux file manager into a path. Already in the
+# tree via tao.
+url = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.13"
+# The tray loop is driven by a glib timeout source on Linux: the glib main
+# context keeps running while the window is unmapped, which the Dioxus runtime
+# does not. glib/gtk 0.18 are already in the tree via tray-icon, so this pins
+# the same version rather than adding a second one.
+glib = "0.18"
 libc = "0.2"
+# zip pulls in bzip2, whose C library is otherwise linked against the system
+# libbz2. A binary built on Ubuntu then needs `libbz2.so.1.0`, a name only
+# Debian-based systems ship (Fedora has `libbz2.so.1`), and the AppImage does
+# not bundle system libraries. The "static" feature compiles libbz2 into the
+# binary instead. Same version zip already uses, so nothing new is added.
+bzip2 = { version = "0.5", features = ["static"] }
+# Microphone-in-use detection (src/libs/mic_activity.rs) talks to the
+# PulseAudio or PipeWire sound server. A pure Rust client, so neither the .deb
+# nor the AppImage needs libpulse.
+pulseaudio = "0.3"
+# OpenSSL is compiled into the binary rather than taken from the host.
+# dioxus-desktop pulls it in on Linux (tungstenite's native-tls) whatever
+# reqwest uses, and a binary linked against libssl.so.3 does not start on
+# distributions that moved to OpenSSL 4, such as Fedora 45. The same version
+# native-tls already uses; "vendored" only changes how openssl-sys builds it.
+openssl = { version = "0.10", features = ["vendored"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 macos-accessibility-client = "0.0.1"
+# Login-item registration via SMAppService (src/utils/auto_startup.rs).
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSError", "NSString"] }
+# The block `NSColor` calls to ask for a colour per light/dark appearance
+# (src/libs/permissions.rs). Already in the dependency tree via dioxus.
+block2 = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
+# Listens for WebView2 process crashes (src/libs/webview_recovery.rs). The
+# version wry builds, so its controller and these handler types are the same.
+webview2-com = "0.38"
+# Microphone-in-use detection (src/libs/mic_activity.rs) and audio-device
+# notifications (src/libs/audio_device_notifications.rs). Same version cpal
+# already builds.
+windows = { version = "0.54", features = [
+  "Win32_Foundation",
+  "Win32_Devices_FunctionDiscovery",
+  "Win32_Media_Audio",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_UI_Shell_PropertiesSystem",
+  "implement",
+] }
 winapi = { version = "0.3", features = [
   "wincon",
   "winuser",
@@ -71,12 +129,18 @@ winapi = { version = "0.3", features = [
   "winnls",
   "processenv",
   "winbase",
+  "minwinbase",
+  "processthreadsapi",
+  "securitybaseapi",
+  "sddl",
 ] }
 
 [build-dependencies]
 chrono = { version = "0.4", features = ["serde"] }
 serde_json = "1.0.140"
 zip = { version = "2.2.0", default-features = false, features = ["deflate"] }
+# Rewrites the stylesheet for the older WebKit on macOS 12 (see build.rs).
+lightningcss = { version = "1.0.0-alpha.72", default-features = false }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
@@ -106,6 +170,9 @@ inherits = "dev"
 [profile.android-dev]
 inherits = "dev"
 
+# Local patch: wraps rdev's TIS* API calls in dispatch::Queue::main().exec_sync()
+# to fix EXC_BREAKPOINT crash on macOS Sequoia+ (HIToolbox requires main queue).
+# Remove this once rdev publishes a release with the upstream fix.
 [patch.crates-io]
 rdev = { path = "patches/rdev" }
 webview2-com-sys = { path = "patches/webview2-com-sys" }

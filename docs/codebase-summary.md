@@ -1,6 +1,6 @@
-# Codebase Summary — MechvibesDX
+# Codebase Summary — Mechvibes
 
-**Last Updated:** 2026-08-03 · **Language:** Rust (1.88+) + Dioxus 0.7.10  
+**Last Updated:** 2026-10-31 · **Language:** Rust (1.88+) + Dioxus 0.7.10  
 **Build:** `cargo build --release` (Windows); CI via GitHub Actions  
 **Platform targets:** Windows (primary), Linux (X11/Wayland), macOS  
 **Current version:** v0.7.0 (device watchdog removed, input injection filter added, trace facility enabled)
@@ -8,7 +8,7 @@
 ## Directory Tree & Module Organization
 
 ```
-mechvibes-dx/
+mechvibes/
 ├── src/
 │   ├── main.rs                 # App entry, engine spawn, worker mode check
 │   ├── libs/                   # Platform & subsystem libraries
@@ -29,12 +29,14 @@ mechvibes-dx/
 │   │   ├── input_worker_host.rs # Worker supervisor & filtering (Windows)
 │   │   ├── rawinput_listener.rs # Raw Input loop (Windows worker only)
 │   │   ├── single_instance.rs  # Single-instance guard (Windows)
-│   │   ├── ui.rs               # Dioxus render loop (minimal now)
+│   │   ├── ui.rs               # Dioxus render loop; theme file drop area, root dialogs and toasts
 │   │   ├── tray.rs             # System tray integration
 │   │   ├── tray_service.rs     # Tray icon management
 │   │   ├── window_manager.rs   # Window control (minimize, restore)
 │   │   ├── theme.rs            # Theme definitions
 │   │   ├── routes.rs           # Dioxus routing
+│   │   ├── safe_mode.rs        # --safe-mode and the remembered marker: window without GPU or transparency
+│   │   ├── webview_recovery.rs # Reloads the page when a WebView2 process dies; repeated crashes turn safe mode on (Windows)
 │   │   ├── protocol.rs         # IPC protocol (if any)
 │   │   ├── file_server.rs      # Asset serving
 │   │   └── (platform-specific)
@@ -50,7 +52,25 @@ mechvibes-dx/
 │   │   ├── paths.rs            # Config/data directory paths
 │   │   ├── manifest.rs         # Soundpack manifest
 │   │   ├── themes.rs           # Theme state
+│   │   ├── saved_themes.rs     # Saved themes list (saved_themes.json): damaged entries kept, read-only when it cannot be read
 │   │   └── rodio_music.rs      # [DEAD CODE] Music player (removed)
+│   ├── i18n/                   # Every string the user reads (see Internationalization)
+│   │   ├── mod.rs              # Language, resolve, system_language, use_language, use_strings, fill, plural
+│   │   ├── detect.rs           # System locale: LC_ALL/LC_MESSAGES/LANG, then sys-locale
+│   │   ├── strings.rs          # Strings (one field per zone), one const per language, for_language
+│   │   └── catalog/            # One file per zone: struct + EN/ZH/ES + ENTRIES
+│   │       ├── mod.rs          # zone! macro, ZONES, IDENTICAL_IS_INTENTIONAL, the invariants
+│   │       ├── chrome.rs       # Title bar, header, volume slider, app info
+│   │       ├── common.rs       # Buttons and words several screens use
+│   │       ├── customize.rs    # Customize page and its tabs
+│   │       ├── devices.rs      # Device selectors
+│   │       ├── errors.rs       # Notices and messages from outside the component tree
+│   │       ├── home.rs         # Home page, update button, app info
+│   │       ├── mood.rs         # Mood page + ambience_text (the ten built-in ambiences)
+│   │       ├── nav.rs          # Dock labels
+│   │       ├── settings.rs     # Settings page
+│   │       ├── soundpacks.rs   # Sound packs page, selector, table, import modals
+│   │       └── tray.rs         # Tray menu
 │   ├── components/             # Dioxus UI components
 │   │   ├── mod.rs
 │   │   ├── app_info.rs         # App info modal
@@ -60,12 +80,29 @@ mechvibes-dx/
 │   │   ├── soundpack_selector.rs # Pack selection dropdown
 │   │   ├── device_selector.rs  # Audio device selector + filtering UI
 │   │   ├── window_controller.rs # Min/max/close buttons
-│   │   ├── theme_toggler.rs    # Dark/light theme switch
+│   │   ├── theme_share.rs      # Share a card or the look to a .mvtheme file, pick one to import, put_on (installs a card) and undo_look
+│   │   ├── customize/          # The Customize page's pieces
+│   │   │   ├── current_theme_row.rs  # Swatch + name of the theme in use; Share / Import / Find more
+│   │   │   ├── customize_tabs.rs     # Themes / Colors / Logo / Background tabs (tab kept for the session)
+│   │   │   ├── themes_tab.rs         # Gallery: Ready-made, My themes, Installed, Find more; card menus
+│   │   │   ├── theme_card.rs         # One theme card: preview, name, color dots, menu
+│   │   │   ├── rename_modal.rs       # Name field for Rename
+│   │   │   ├── look_editor.rs        # use_look_editor: edits saved on their own (300 ms), apply_card
+│   │   │   ├── colors_tab.rs         # Ready-made colors, My colors, New colors, delete with confirm (not the colors in use)
+│   │   │   ├── colors_editor_modal.rs # New / edit colors; saves through safe_theme_css
+│   │   │   ├── part_panel.rs         # Shared Logo / Background shell: switch, first edit turns the part on, Start over
+│   │   │   ├── logo_tab.rs           # Logo fields and Sound on / Sound off preview
+│   │   │   └── background_tab.rs     # Background fields
 │   │   ├── volume_slider.rs    # Volume control
 │   │   ├── ui/                 # Reusable UI components
 │   │   │   ├── mod.rs
 │   │   │   ├── modal.rs        # Base modal
-│   │   │   ├── color_picker.rs # Color selector
+│   │   │   ├── color_picker.rs # Color selector; THEME_COLOR_OPTIONS; a typed color saves only once complete
+│   │   │   ├── fill_field.rs   # Color or Image switch for one fill
+│   │   │   ├── image_picker.rs # Picks an image and copies it into the images folder
+│   │   │   ├── confirm_modal.rs # Yes / no dialog
+│   │   │   ├── theme_import_modal.rs # The one "Use this theme?" dialog (root): files, drops, library links, checklist, Undo
+│   │   │   ├── toast.rs        # Toasts (root) for notices, with Show file / Undo
 │   │   │   ├── soundpack_table.rs # Soundpack list table
 │   │   │   ├── soundpack_import_modal.rs # Drag-drop importer
 │   │   │   ├── confirm_delete_modal.rs # Delete confirmation
@@ -77,7 +114,7 @@ mechvibes-dx/
 │   │       ├── mod.rs
 │   │       ├── home.rs         # Main page (logo + settings)
 │   │       ├── soundpacks.rs   # Soundpack management
-│   │       ├── customize.rs    # UI customization (logo, background)
+│   │       ├── customize.rs    # Customize page: current theme row + tabs (see components/customize/)
 │   │       ├── settings.rs     # Audio, device, I/O settings
 │   │       └── mood.rs         # [DEPRECATED] Music/ambiance player UI
 │   └── utils/                  # Utilities & helpers
@@ -90,10 +127,21 @@ mechvibes-dx/
 │       ├── soundpack_installer.rs # Pack drag-drop install
 │       ├── platform.rs         # Platform detection
 │       ├── theme.rs            # Theme color helpers
+│       ├── theme_share.rs      # .mvtheme read/write and checks, Look, ImportParts (see theme-file-format.md)
+│       ├── theme_share/
+│       │   ├── wire_v1.rs      # Frozen format 1 layout of theme.json
+│       │   └── fixtures/v1/    # Files written by v3.3.0, pinned by tests
+│       ├── custom_images.rs    # Saves picked and imported images as img-<content hash>.<ext>; owned-images.json; clears unused ones
+│       ├── theme_library.rs    # Saved themes logic: sync_action / run_sync, my copy names, installing cards
+│       ├── starter_themes.rs   # The ready-made themes built in from assets/starter-themes/
+│       ├── look_undo.rs        # One-step Undo after a theme or the Default look goes on (memory only, pointer included)
+│       ├── notice.rs           # Thread-safe messages for the user, shown as toasts
+│       ├── deep_link.rs        # mechvibes:// links and .mvtheme files from the command line or a second launch
 │       ├── time.rs             # Time formatting
 │       ├── delay.rs            # Delay/sleep utilities
 │       ├── spacing.rs          # UI spacing constants
 │       ├── logger.rs           # Logging setup
+│       ├── log_file.rs         # Copy of the log on disk: logs/last-run.log, three runs kept, 2 MB cap
 │       ├── auto_startup.rs     # Windows auto-start registry
 │       ├── auto_updater.rs     # Auto-update checker
 │       ├── config_converter.rs # Config format migrations
@@ -102,24 +150,26 @@ mechvibes-dx/
 ├── Cargo.lock              # Locked dependency versions
 ├── build.rs                # Pre-build script (Windows icon setup)
 ├── .github/
+│   ├── actions/linux-system-deps/ # Shared Linux apt dependency list (used by ci.yml)
 │   └── workflows/
-│       └── release.yml         # Release workflow: tag → build → GitHub release
+│       └── ci.yml              # Build + test + package matrix (Windows, Linux, macOS); drafts a release if a tag points at the built commit
 ├── scripts/
 │   ├── bump-version.ps1        # Increment version (PowerShell)
 │   ├── extract-changelog.ps1   # Extract CHANGELOG.md section (PowerShell)
 │   ├── build-windows-installer.ps1 # Inno Setup builder (Windows)
 │   ├── build-macos-app.sh      # .app + DMG assembler (macOS)
-│   └── build-linux-appimage.sh # AppDir + AppImage assembler (Linux)
+│   ├── build-linux-appimage.sh # .deb + AppImage assembler (Linux)
+│   ├── ci-check.sh             # toolchain check + cargo check + cargo test (CI and local)
+│   └── lib/common.sh           # shared bash helpers (toolchain check, asset-name check)
 ├── installer/
 │   ├── windows/
-│   │   └── mechvibes-dx-setup.iss # Inno Setup config
+│   │   └── mechvibes-setup.iss # Inno Setup config
 │   └── README.md                # Installer docs
-├── debian/
-│   ├── postinst             # Post-install hook (add user to input group)
-│   └── postrm               # Post-remove hook
 ├── assets/
 │   ├── icon.ico             # Windows taskbar icon
-│   └── icon.png             # Linux/macOS app icon
+│   ├── icon.png             # Linux/macOS app icon
+│   ├── starter-themes/      # Ready-made .mvtheme files built into the app, CREDITS.md
+│   └── flags/               # Language flags for Settings > General > Language (us, cn, es)
 ├── soundpacks/              # Bundled default soundpacks
 │   └── (pack directories)
 ├── docs/
@@ -155,7 +205,7 @@ mechvibes-dx/
 
 5. **Spawn input listeners:** Platform-specific.
    - Windows: `input_worker_host.rs` (spawns worker + reads stdout).
-   - Linux: `input_listener.rs` (rdev) + `evdev_input_listener.rs` (optional direct).
+   - Linux: `evdev_input_listener.rs` on X11 and Wayland whenever `/dev/input` is readable, with hot-plug; otherwise `input_listener.rs` (rdev) + `focused_input_listener.rs` (device_query) on X11, or rdev for the mouse only on Wayland.
    - macOS: `input_listener.rs` (rdev).
 
 6. **Spawn audio engine:** `libs::audio::engine::spawn_engine()` before Dioxus.
@@ -244,14 +294,17 @@ pub struct AppConfig {
     pub enabled_mice: Vec<String>,       // Device IDs
     
     // UI customization
+    pub language: Option<Language>, // None = follow the system language
     pub theme: Theme,
     pub logo_customization: LogoCustomization,
     pub background_customization: BackgroundCustomization,
+    pub active_theme_id: Option<String>, // Saved theme id or "starter:<slug>"; None = Default or not saved yet
     
     // Ambiance
     pub ambiance_active_sounds: HashMap<String, f32>, // sound_id → volume
     pub ambiance_global_volume: f32,
     pub ambiance_is_muted: bool,
+    pub ambiance_custom_sounds: Vec<CustomMoodSound>, // user-added sounds; files in data/mood_sounds
     
     // System
     pub auto_start: bool,
@@ -262,8 +315,8 @@ pub struct AppConfig {
 ```
 
 **Storage:**
-- Linux/macOS: `~/.local/share/mechvibes-dx/config.json`
-- Windows: `HKEY_CURRENT_USER\Software\MechvibesDX` (registry) + JSON fallback
+- Linux/macOS: `~/.local/share/mechvibes/config.json`
+- Windows: `HKEY_CURRENT_USER\Software\Mechvibes` (registry) + JSON fallback
 
 ### `SoundPack` (Soundpack Definition, `src/state/soundpack.rs`)
 
@@ -317,6 +370,98 @@ pub struct InputChannels {
 ```
 
 **Receiver types:** `crossbeam_channel::Receiver` (supports `select!`).
+
+## Internationalization (i18n)
+
+Every string the user reads comes from a typed catalog in `src/i18n/`. Nothing is read from disk at runtime and no i18n crate is used: the only dependency this feature added is `sys-locale = "0.3"`, for one platform query.
+
+### The model
+
+`Language` (`src/i18n/mod.rs`) is `En | Zh | Es` and serializes as its primary subtag (`"en"`, `"zh"`, `"es"`), so the identifier in `config.json` is stable across reordering the enum. `native_label()` returns `English` / `简体中文` / `Español` and is **never translated**: a language is named in its own language, or the one reader who needs it cannot find it. `from_bcp47` keeps only the primary subtag (`es-AR` → `Es`, `zh_TW.UTF-8` → `Zh`) and answers `None` for a language the app does not speak. Chinese has one Simplified catalog for now, so a Traditional locale lands there instead of falling back to English.
+
+`AppConfig::language` is `Option<Language>` (`src/state/config.rs`). **`None` means "follow the system"**, which is why there is no fourth `System` variant: it is the absence of a preference, not a language. `resolve(preferred)` is `preferred.unwrap_or_else(system_language)`. A config written before the field existed carries no `language` key and loads as `None` (an `Option` field may be absent), so an upgrade keeps the OS language instead of being pinned to English. The field is listed in `data_equals`, which is what `config_writer::apply` uses to decide whether to persist, so choosing a language is saved like any other setting; a damaged value falls back to "follow the system" through `parse_lenient`.
+
+### Detection (two layers)
+
+`src/i18n/detect.rs`, in this order:
+
+1. **The POSIX environment** — `LC_ALL`, then `LC_MESSAGES`, then `LANG`. The first value that is not empty, `C` or `POSIX` wins. `env_locale_from` takes the lookup as a closure so the precedence is testable: `std::env::set_var` is `unsafe` in edition 2024 and races between parallel tests. This is the precedence the repo already had in telemetry.
+2. **`sys_locale::get_locale()`** — the preferred UI language on Windows, `NSLocale` on macOS, `setlocale` on Unix.
+
+The second layer is not redundancy. An app started from the Windows desktop or from Finder inherits no `LANG` at all, so the environment alone would answer "unknown" on exactly the platforms where most people launch it from an icon, and the app would open in English regardless of the system language. `system_locale` tries layer 1 and falls back to layer 2; `system_language` runs that once and caches it in a `OnceLock`, so every render does not hit the platform API and the language cannot change halfway through a screen.
+
+Telemetry keeps its own private copy of layer 1 in `src/utils/telemetry.rs`, on purpose: it feeds an anonymous launch metric whose continuity nobody asked to change. The duplication is documented in both places; unifying it is a metrics decision, not a refactor.
+
+### The catalog
+
+`src/i18n/catalog/` holds one file per zone. A zone is a group of screens edited together (`settings`, `soundpacks`, `tray`…), so two people can translate different parts at the same time without touching the same file. Each file has one `zone!` block with one line per key and one column per language:
+
+```rust
+zone! {
+    NavStrings {
+        home: "Home", "首页", "Inicio",
+    }
+}
+```
+
+The `zone!` macro (`src/i18n/catalog/mod.rs`) generates the struct, the three `const`s (`EN`, `ZH`, `ES`) and the test-only `ENTRIES` table from that one list:
+
+- **A typo does not compile.** `strings.settings.page_title` is a field access; there is no lookup by name, so a misspelled key is `no field … on type …`.
+- **A key cannot be missing from one language.** All three `const`s come from the same list, so a key without its three columns is a macro arity error.
+- **A new zone must be registered.** A new module does not compile until its struct is a field of `Strings` (`src/i18n/strings.rs`) and appears in all three language `const`s. Adding it to `ZONES` (next to the `zone!` block) is what puts it under the invariants — the compiler does not ask for that one.
+
+`Strings` is the composed struct, one field per zone. `src/i18n/strings.rs` builds one `const Strings` per language out of the zone `const`s and `for_language` matches on the variant; `Language::strings()` hands out a `&'static Strings`, so nothing is allocated per render.
+
+**Invariants** — `src/i18n/catalog/mod.rs` walks every zone's `ENTRIES`:
+
+| Test | Catches |
+|------|---------|
+| `no_translation_is_blank` | a language left empty |
+| `no_translation_has_surrounding_whitespace` | spacing baked into a value, which an editor trims and no review sees — the separator belongs at the call site |
+| `every_translation_keeps_the_english_placeholders` | a translation that drops or repeats `{}`, which `fill` would then misplace silently |
+| `every_translation_differs_from_the_base_language` | a column copied from the English |
+| `the_allowlist_has_no_stale_entries` | an allowlist entry naming a key that no longer exists, or with no reason |
+| `every_language_resolves_to_a_catalog` | a language wired to an empty catalog — the type system cannot tell |
+
+**The allowlist.** `IDENTICAL_IS_INTENTIONAL` is the reviewed list of entries whose translation legitimately equals the English one, each with its reason on the same line. It is not a way to silence a failure: `Error` and `Color` are the correct Spanish words, and `General` names the section identically. Such a word still belongs in the catalog rather than as a literal at the call site — Spanish happens to spell three of these the same, German or French would not, so the key is what keeps the word translatable for the next language even when this one coincides. A hardcoded literal cannot be translated at all.
+
+Two zones guard what the compiler cannot. `nav.rs` pins the English dock labels to the text users already had, so the migration re-worded nothing on screen. `mood.rs` carries `every_built_in_ambience_has_its_text_in_every_language`, because the ten built-in ambiences are looked up by `id` through `ambience_text` and nothing makes a new one arrive with its two keys.
+
+### `fill` and `plural`
+
+- `fill(template, &[args])` replaces `{}` in order. `format!` requires a literal format string, so `format!(strings.some_key, n)` does not compile and every count-dependent sentence would have to be split around its number at the call site. A placeholder with no matching argument stays visible as `{}` instead of panicking: a stray `{}` is a bug report, a render panic is a dead window.
+- `plural(one, other, count)` picks between two catalog keys with the `_one` / `_other` suffix. Count-dependent wording belongs in the data, not in a `match` at the call site, and a language that does not inflect for number (Chinese) writes the same text in both keys.
+
+### Hooks and the `use_memo` rule
+
+- `use_language()` reads the config signal through `use_config()` and resolves it with `resolve`.
+- `use_strings()` is `use_language().strings()`, so a component that calls it is subscribed to the config signal and re-renders when the language changes. There is no global language variable and nothing is invalidated by hand.
+
+**No translated value goes inside a `use_memo`.** A memo recomputes only when a signal read *inside* its closure changes, so a value captured outside keeps the language it was computed with until the component unmounts. Call `use_strings()` in the component body; `use_memo` stays for config values that are not text.
+
+### Adding a Language
+
+1. Add the variant to `Language` (`src/i18n/mod.rs`) and its arms in `tag` and `native_label`; add it to `Language::ALL` and bump the count in `the_selector_lists_every_language`. The compiler names the first two; `ALL` is the one place it does not check.
+2. Widen `zone!` (`src/i18n/catalog/mod.rs`) by one column: one more `literal` in the matcher, one more `const` it emits, one more column in `ENTRIES`. The invariant tests destructure `(key, en, zh, es)`, so they change shape with it.
+3. Fill the new column in every zone file — eleven today. A file left behind fails with a macro error on the offending line: it points at the line, not at the key.
+4. `src/i18n/strings.rs`: one more `const Strings` and an arm in `for_language`, whose match is exhaustive.
+5. A flag in `assets/flags/` and its arm in `flag_for` (`src/components/pages/settings.rs`).
+6. `cargo test`.
+
+**What the compiler catches:** a missing arm in `tag`, `native_label`, `for_language` or `flag_for`; a zone file with the wrong number of columns; a misspelled key at a call site.
+**What it cannot:** whether a column is a real translation or a copy of the English, which is `every_translation_differs_from_the_base_language` plus `IDENTICAL_IS_INTENTIONAL`; an ambience added without its text, which is `mood.rs`'s test; a forgotten entry in `Language::ALL`; and a zone left out of `ZONES`, whose entries then escape the invariants entirely.
+
+### What is not in the catalog
+
+- **The wordmark.** `logo.rs` draws "Mechvibes" as part of the mark (`src/components/logo.rs`), and `APP_NAME` (`src/utils/constants.rs`) is what `fill` splices into a sentence. A brand is not a translation: giving every translator the name to retype invites them to translate it.
+- **DaisyUI theme identifiers.** The `data-theme` names DaisyUI switches on (`light`, `synthwave`, …) are identifiers in `src/libs/theme.rs`, not text. The user-facing label of a mode (`Light`, `Dark`, `System`) is in the catalog.
+- **URLs and file paths.** A link is a URL where the code opens it (`LIBRARY_BASE_URL` in `src/utils/constants.rs`, the release and social links in `src/components/pages/settings.rs` and `src/components/window_controller.rs`), not a key; a path is an argument to a catalog sentence, never a key.
+- **Key combinations.** `Ctrl+Alt+M` is written inside the sentence that mentions it, so the translator moves the words around a shortcut nobody translates.
+- **Spacing and punctuation around a value.** The space after `Volume`, the `%` after a number, the `❌` before an error: layout stays at the call site, because an editor trimming trailing whitespace must not change what the user sees.
+
+### The layout constraint
+
+The dock is a bar of five buttons where each label gets a fixed, equal slice of the window width. A translation that does not fit does not only look wrong: it wraps to a second line, pushes the icon row up and misaligns the whole bar (it did happen, with "Paquetes de sonido"). Translations are shortened until they fit — `Paquetes` — and the dock is not restructured around the longest label.
 
 ## Common Development Tasks
 
@@ -404,11 +549,11 @@ Keyboard events with NULL source device (`hDevice`) are dropped before transmiss
 
 ## Telemetry (v0.7.1)
 
-`src/utils/telemetry.rs` sends a single anonymous `app_started` event per launch to Aptabase (`POST {region-host}/api/v0/events`, region derived from the app-key prefix). Payload: OS name/version, app version, locale. No keystrokes, no personal data, no persistent identifiers (session id is generated per launch, never stored).
+`src/utils/telemetry.rs` sends a single anonymous launch ping per app start to the website (`POST {LIBRARY_BASE_URL}/api/app/launch`, one JSON object: `os`, `osVersion`, `appVersion`, `locale`, `debug`). The site adds it to a per-day counter (country from Cloudflare's `CF-IPCountry`), keeps no IP or single launches, and skips `debug: true` pings. No keystrokes, no personal data, no identifiers of any kind.
 
 - Gated by `AppConfig::enable_telemetry` (default `true`; toggle in Settings, Privacy section). Off means zero outbound requests.
+- Windows installer: the "Information" page (`installer/windows/privacy.txt`) shows what is sent, with a "Share anonymous usage stats" checkbox, ticked unless `config.json` already has it off. An install someone clicks through writes the answer to `HKCU\Software\Mechvibes\TelemetryChoice` (DWORD 1/0); a silent install (auto-update, winget) writes nothing. On start, `telemetry::take_installer_choice` reads and deletes that value and `main.rs` applies it through `config_writer::apply` before the ping, so a later change in Settings is never overruled.
 - Fire-and-forget on a background thread with a short timeout; network errors are swallowed. Never touches the engine loop, input worker, or UI poll loop.
-- A placeholder app key makes the module inert, so forks without their own Aptabase app send nothing.
 - Config-race warning: the sender must never hold a loaded `AppConfig` across an await and save it back (see Common Pitfalls).
 
 ## Dependency Overview
@@ -461,13 +606,11 @@ cargo test --release  # For audio tests (opt=2 in dev profile)
 - Bumped via `scripts/bump-version.ps1` (PowerShell, Windows).
 - CHANGELOG.md updated manually before tagging.
 
-**Release workflow (`.github/workflows/release.yml`):**
-1. Tag pushed as `v0.6.0`.
-2. GitHub Actions checks tag matches `Cargo.toml` version.
-3. Runs `cargo test --release` + `cargo build --release`.
-4. Calls `scripts/build-windows-installer.ps1` (Inno Setup).
-5. Extracts changelog section via `scripts/extract-changelog.ps1`.
-6. Creates draft GitHub release with installer asset.
+**Build and release workflow (`.github/workflows/ci.yml`):** one workflow for every build and for releases. Triggers: pull requests into `main` (verification only, nothing uploaded), pushes to `main` and manual dispatch (packages kept as artifacts of the run). A tag push is not a trigger; a tag is noticed by the run that built its commit. So there is one run per commit: no second run for the tag, no duplicate build, and the packages and the draft release live in the same run. Only `main` saves the cargo cache.
+1. `build` job (every run): a matrix (Windows, Linux, macOS on Apple Silicon and on Intel, in parallel); each leg reads the version from `Cargo.toml`, runs `scripts/ci-check.sh --release`, then its packaging script (`build-windows-installer.ps1`, `build-linux-appimage.sh`, `build-macos-app.sh`), which check that Rust is at least `rust-version` from `Cargo.toml`, build with `--locked` and check their own output, and uploads `windows-release`, `linux-release`, `macos-arm64-release` and `macos-x86_64-release` (except for pull requests).
+2. `tag` job (not on PRs): after the builds, asks the remote (`resolve_release_tag` in `scripts/lib/common.sh`) whether `v<Cargo.toml version>` points at the built commit. No tag means an ordinary build; a `v*` tag that does not match `Cargo.toml` fails. It also decides whether to sign Windows (release tag or a manual run with `sign: true`, and only if `SIGNPATH_API_TOKEN` exists).
+3. `sign-windows` job (only when `tag` decided to sign): signs `mechvibes.exe` on SignPath, packages the installer from it (`build-windows-installer.ps1 -PackageOnly`), signs the installer and uploads `windows-installer-signed`. `SIGNPATH_SIGNING_POLICY` in `ci.yml` picks `test-signing` (release keeps the unsigned installer) or `release-signing` (release ships the signed one).
+4. `release` job (only if `tag` found one): extracts the changelog section (`scripts/extract-changelog.ps1`), downloads this run's packages, generates `SHA256SUMS.txt`, refuses a tag that already has a release, and creates one draft GitHub release with every asset. If the tag arrives after the run finished, re-run the `tag` job; the packages are kept with the run.
 
 **Platforms:**
 - Windows: Inno Setup EXE installer (interim; waiting for dioxus bundle fix DioxusLabs/dioxus#5723).
@@ -523,10 +666,9 @@ cargo clippy               # Lint (baseline ~180 warnings pre-existing)
 3. **Injected input opt-in:** Make the keyboard injection filter configurable for users who want on-screen keyboards or remote-desktop input to trigger sounds.
 4. **Per-device filtering (Linux):** Direct evdev device selection.
 5. **macOS focus tracking:** Determine if needed; implement via CGEventTap if yes.
-6. **Toast notifications:** Centralized system (currently only stderr).
-7. **Soundpack preview:** Play pack sound without saving config.
-8. **Customizable key bindings:** Remap hotkey from Ctrl+Alt+M.
-9. **Cloud soundpacks:** Download/share packs online (infrastructure).
+6. **Soundpack preview:** Play pack sound without saving config.
+7. **Customizable key bindings:** Remap hotkey from Ctrl+Alt+M.
+8. **Cloud soundpacks:** Download/share packs online (infrastructure).
 
 ---
 

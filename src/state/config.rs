@@ -59,6 +59,26 @@ impl Default for LogoCustomization {
     }
 }
 
+impl LogoCustomization {
+    /// What the logo looks like while the user's own logo is off: the
+    /// theme's main colour with a faint fill of it, faded when sound is off.
+    /// Customize starts from this when the saved settings are still the
+    /// defaults, so the first change does not turn the logo another colour.
+    pub fn theme_look() -> Self {
+        let main = "var(--color-primary)".to_string();
+        let fill = "oklch(from var(--color-primary) l c h / 0.05)".to_string();
+        Self {
+            border_color: main.clone(),
+            text_color: main.clone(),
+            shadow_color: main,
+            background_color: fill.clone(),
+            muted_background: fill,
+            dimmed_when_muted: true,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BackgroundCustomization {
     pub background_color: String,
@@ -121,28 +141,71 @@ pub struct AppConfig {
     /// Soundpacks whose "New" badge has been cleared by selecting them.
     #[serde(default)]
     pub soundpacks_seen: Vec<String>,
+    /// Soundpacks the user starred, by folder path. Only starred packs are
+    /// listed in the pack pickers on Home; a type with none falls back on its
+    /// built-in packs (`soundpack_library::is_starred`).
+    #[serde(default)]
+    pub pinned_soundpacks: Vec<String>,
     // Device settings
     pub selected_audio_device: Option<String>, // Selected audio output device
     pub enabled_keyboards: Vec<String>, // Enabled physical keyboards (by device instance ID)
     pub enabled_mice: Vec<String>, // Enabled physical mice (by device instance ID)
     // UI settings
+    /// The language the window is shown in.
+    ///
+    /// `None` means "follow the system", which is also what a config written
+    /// before this field existed means: an upgrade keeps the OS language
+    /// instead of silently pinning English. The Settings selector writes
+    /// `Some(...)` for an explicit choice and `None` for "System".
+    pub language: Option<crate::i18n::Language>,
     pub theme: Theme,
     pub custom_css: String, // Legacy field for existing custom CSS
     pub logo_customization: LogoCustomization,
     pub enable_logo_customization: bool, // Enable/disable logo customization panel
     pub background_customization: BackgroundCustomization,
     pub enable_background_customization: bool, // Enable/disable background customization panel
+    /// The saved theme the look on screen belongs to: a saved theme id, or
+    /// "starter:<slug>". None means the Default theme or a look not saved yet.
+    pub active_theme_id: Option<String>,
     // Music player settings
     pub music_player: MusicPlayerConfig, // Ambiance settings
     pub ambiance_active_sounds: HashMap<String, f32>, // sound_id -> volume (0.0 to 1.0)
     pub ambiance_global_volume: f32, // 0.0 to 1.0 - global multiplier
     pub ambiance_is_muted: bool,
+    /// Sounds the user added to Mood, in the order they were added. Their
+    /// files live in this copy's Mood sounds folder.
+    pub ambiance_custom_sounds: Vec<CustomMoodSound>,
     // Note: ambiance play state is not persistent - always starts paused
     // System settings
     pub auto_start: bool,
-    pub start_minimized: bool, // Start minimized to tray when auto-starting with Windows
+    pub start_minimized: bool, // Start minimized to tray when starting at login
+    /// Open hidden in the tray on every start, not only at login.
+    pub start_hidden: bool,
+    /// Go quiet while another app is using a microphone.
+    pub mute_while_mic_in_use: bool,
+    /// Muting the app (tray, Ctrl+Alt+M, Home, the microphone mute) quiets
+    /// Mood as well as the keyboard and mouse.
+    pub mute_mood_with_sounds: bool,
     pub landscape_mode: bool, // Enable/disable landscape mode layout
+    /// Show the bottom dock as a floating pill instead of a full-width bar.
+    /// Off by default, so an absent field keeps the existing look.
+    pub floating_dock: bool,
+    /// Windows: play keys that software sends, such as on-screen keyboards.
+    /// Off by default, because input methods (Telex and the like) send their
+    /// corrections the same way and would otherwise play bursts of sounds.
+    pub play_on_screen_keyboard: bool,
     pub auto_update: AutoUpdateConfig, // Auto-update settings
+}
+
+/// A sound the user added to Mood from a file of their own.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CustomMoodSound {
+    /// "custom-<32 hex>", taken from the file's content.
+    pub id: String,
+    /// Shown in the list: the picked file's name without its extension.
+    pub name: String,
+    /// The copy's name inside the Mood sounds folder.
+    pub file_name: String,
 }
 
 /// Parse a config document, discarding only the entries that cannot be read.
@@ -197,7 +260,7 @@ pub fn parse_lenient(contents: &str) -> Result<AppConfig, String> {
 }
 
 /// Outcome of trying to move an unparseable config out of the way.
-enum Preserved {
+pub(crate) enum Preserved {
     /// There was no file to preserve - a first run, or it was deleted.
     Nothing,
     /// The user's bytes now live at this path and are safe to overwrite from.
@@ -213,8 +276,8 @@ enum Preserved {
 /// default file without a window where both are half-written. An existing
 /// `.corrupt` from an earlier failure is never clobbered - the first failure
 /// usually holds the settings worth recovering, so later ones get a numbered
-/// suffix instead.
-fn preserve_corrupt_config(config_path: &std::path::Path) -> Preserved {
+/// suffix instead. Works on any file, and the colors list uses it too.
+pub(crate) fn preserve_corrupt_config(config_path: &std::path::Path) -> Preserved {
     if !config_path.exists() {
         return Preserved::Nothing;
     }
@@ -264,21 +327,30 @@ impl AppConfig {
             && self.selected_audio_device == other.selected_audio_device
             && self.soundpack_added_at == other.soundpack_added_at
             && self.soundpacks_seen == other.soundpacks_seen
+            && self.pinned_soundpacks == other.pinned_soundpacks
             && self.enabled_keyboards == other.enabled_keyboards
             && self.enabled_mice == other.enabled_mice
+            && self.language == other.language
             && self.theme == other.theme
             && self.custom_css == other.custom_css
             && self.logo_customization == other.logo_customization
             && self.enable_logo_customization == other.enable_logo_customization
             && self.background_customization == other.background_customization
             && self.enable_background_customization == other.enable_background_customization
+            && self.active_theme_id == other.active_theme_id
             && self.music_player == other.music_player
             && self.ambiance_active_sounds == other.ambiance_active_sounds
             && self.ambiance_global_volume == other.ambiance_global_volume
             && self.ambiance_is_muted == other.ambiance_is_muted
+            && self.ambiance_custom_sounds == other.ambiance_custom_sounds
             && self.auto_start == other.auto_start
             && self.start_minimized == other.start_minimized
+            && self.start_hidden == other.start_hidden
+            && self.mute_while_mic_in_use == other.mute_while_mic_in_use
+            && self.mute_mood_with_sounds == other.mute_mood_with_sounds
             && self.landscape_mode == other.landscape_mode
+            && self.floating_dock == other.floating_dock
+            && self.play_on_screen_keyboard == other.play_on_screen_keyboard
             && self.auto_update == other.auto_update
     }
 
@@ -441,23 +513,32 @@ impl Default for AppConfig {
             enable_mouse_sound: true, // Default mouse sounds enabled
             soundpack_added_at: HashMap::new(),
             soundpacks_seen: Vec::new(),
+            pinned_soundpacks: Vec::new(),
             selected_audio_device: None, // Default to system default audio device
             enabled_keyboards: Vec::new(), // Default to no keyboards enabled (all keyboards will work)
             enabled_mice: Vec::new(), // Default to no mice enabled (all mice will work)
+            language: None, // Follow the system language until the user chooses one
             theme: Theme::BuiltIn(BuiltInTheme::System), // Default to System theme
             custom_css: String::new(),
             logo_customization: LogoCustomization::default(),
             enable_logo_customization: false, // Default logo customization disabled
             background_customization: BackgroundCustomization::default(),
             enable_background_customization: false, // Default background customization disabled
+            active_theme_id: None,
             music_player: MusicPlayerConfig::default(),
             ambiance_active_sounds: HashMap::new(),
             ambiance_global_volume: 0.5, // Default global ambiance volume to 50%
             ambiance_is_muted: false,
+            ambiance_custom_sounds: Vec::new(),
             // Note: ambiance play state is not persistent - always starts paused
             auto_start: false,
             start_minimized: false, // Default to not starting minimized
+            start_hidden: false,
+            mute_while_mic_in_use: false,
+            mute_mood_with_sounds: true,
             landscape_mode: false, // Default landscape mode disabled
+            floating_dock: false, // Default to the full-width dock
+            play_on_screen_keyboard: false,
             auto_update: AutoUpdateConfig::default(),
         }
     }
@@ -466,6 +547,34 @@ impl Default for AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_theme_look_matches_the_logo_with_customization_off() {
+        use crate::components::logo::logo_style;
+
+        let look = LogoCustomization::theme_look();
+        for sound_on in [true, false] {
+            let (theme_class, theme_style) = logo_style(None, sound_on, false);
+            let (own_class, own_style) = logo_style(Some(&look), sound_on, false);
+            // The theme's logo takes its border and text from classes.
+            assert!(theme_class.contains("border-primary text-primary"));
+            assert!(
+                own_style.contains("border-left-color: var(--color-primary); color: var(--color-primary);"),
+                "{}",
+                own_style
+            );
+            // The border and text colours the theme's logo leaves to classes.
+            let from_classes = |d: &str| d.ends_with("-color: revert-layer") || d == "color: revert-layer";
+            for declaration in theme_style
+                .split(';')
+                .map(str::trim)
+                .filter(|d| !d.is_empty() && !from_classes(d))
+            {
+                assert!(own_style.contains(declaration), "{:?} missing from {:?}", declaration, own_style);
+            }
+            assert_eq!(theme_class.contains("opacity-50"), own_class.contains("opacity-50"), "sound on: {}", sound_on);
+        }
+    }
 
     /// Why `save()` is `pub(in crate::state)` and `config_writer::apply` is the
     /// only public way to write.
@@ -501,6 +610,200 @@ mod tests {
     }
 
 
+
+    /// The value written is the language's subtag, so the file stays readable
+    /// and the identifier outlives any reordering of the enum.
+    #[test]
+    fn the_chosen_language_round_trips_as_its_subtag() {
+        use crate::i18n::Language;
+
+        let document = config_json_with(&[("language", serde_json::json!("zh"))]);
+        let restored = parse_lenient(&document).expect("an explicit language must parse");
+        assert_eq!(restored.language, Some(Language::Zh));
+
+        let serialized = serde_json::to_value(&restored).expect("config serializes");
+        assert_eq!(serialized["language"], serde_json::json!("zh"));
+    }
+
+    /// A config written before `language` existed must load on the system
+    /// language, not pinned to English and not reset.
+    #[test]
+    fn a_config_without_the_language_field_follows_the_system() {
+        let mut value = serde_json::to_value(AppConfig::default()).expect("config serializes");
+        value.as_object_mut().expect("config is a json object").remove("language");
+
+        let restored: AppConfig = serde_json
+            ::from_value(value)
+            .expect("configs predating the language field must deserialize, not reset");
+
+        assert_eq!(restored.language, None, "no stored choice means follow the system");
+    }
+
+    /// The selector stores `null` for "System", so an explicit null has to read
+    /// back as no preference rather than as a damaged entry.
+    #[test]
+    fn a_null_language_means_follow_the_system() {
+        let document = config_json_with(&[("language", serde_json::Value::Null)]);
+        let restored = parse_lenient(&document).expect("a null language must not fail the document");
+
+        assert_eq!(restored.language, None);
+    }
+
+    /// A hand-edited or damaged value costs only that field, and the fallback is
+    /// the system language rather than a silent English pin.
+    #[test]
+    fn a_damaged_language_value_falls_back_to_the_system() {
+        for damaged in [serde_json::json!("klingon"), serde_json::json!(7)] {
+            let document = config_json_with(&[("language", damaged.clone())]);
+            let restored = parse_lenient(&document)
+                .unwrap_or_else(|_| panic!("a damaged language {damaged} must not fail the document"));
+
+            assert_eq!(restored.language, None, "damaged value {damaged} must follow the system");
+        }
+    }
+
+    /// A config from before "Start hidden" loads with the window shown, and
+    /// switching it on is saved.
+    #[test]
+    fn start_hidden_is_off_until_switched_on_and_is_saved() {
+        let mut value = serde_json::to_value(AppConfig::default()).expect("config serializes");
+        value.as_object_mut().expect("config is a json object").remove("start_hidden");
+        let restored: AppConfig = serde_json
+            ::from_value(value)
+            .expect("configs predating start_hidden must deserialize, not reset");
+        assert!(!restored.start_hidden);
+
+        let mut toggled = restored.clone();
+        toggled.start_hidden = true;
+        assert!(!toggled.data_equals(&restored), "the toggle must mark the config dirty");
+    }
+
+    /// A config from before "Floating dock" loads with the full-width dock,
+    /// and switching it on is saved.
+    #[test]
+    fn floating_dock_is_off_until_switched_on_and_is_saved() {
+        let mut value = serde_json::to_value(AppConfig::default()).expect("config serializes");
+        value.as_object_mut().expect("config is a json object").remove("floating_dock");
+        let restored: AppConfig = serde_json
+            ::from_value(value)
+            .expect("configs predating floating_dock must deserialize, not reset");
+        assert!(!restored.floating_dock);
+
+        let mut toggled = restored.clone();
+        toggled.floating_dock = true;
+        assert!(!toggled.data_equals(&restored), "the toggle must mark the config dirty");
+    }
+
+    /// A config from before the on-screen keyboard switch loads with it off,
+    /// so input-method corrections stay silent, and switching it on is saved.
+    #[test]
+    fn on_screen_keyboard_sounds_are_off_until_switched_on_and_are_saved() {
+        let mut value = serde_json::to_value(AppConfig::default()).expect("config serializes");
+        value.as_object_mut().expect("config is a json object").remove("play_on_screen_keyboard");
+        let restored: AppConfig = serde_json
+            ::from_value(value)
+            .expect("configs predating play_on_screen_keyboard must deserialize, not reset");
+        assert!(!restored.play_on_screen_keyboard);
+
+        let mut toggled = restored.clone();
+        toggled.play_on_screen_keyboard = true;
+        assert!(!toggled.data_equals(&restored), "the toggle must mark the config dirty");
+    }
+
+    /// A config from before the microphone mute loads with it off, and
+    /// switching it on is saved.
+    #[test]
+    fn mute_while_mic_in_use_is_off_until_switched_on_and_is_saved() {
+        let mut value = serde_json::to_value(AppConfig::default()).expect("config serializes");
+        value.as_object_mut().expect("config is a json object").remove("mute_while_mic_in_use");
+        let restored: AppConfig = serde_json
+            ::from_value(value)
+            .expect("configs predating mute_while_mic_in_use must deserialize, not reset");
+        assert!(!restored.mute_while_mic_in_use);
+
+        let mut toggled = restored.clone();
+        toggled.mute_while_mic_in_use = true;
+        assert!(!toggled.data_equals(&restored), "the toggle must mark the config dirty");
+    }
+
+    /// A config from before pinning loads with nothing pinned, and pinning a
+    /// pack is saved.
+    #[test]
+    fn pinned_soundpacks_start_empty_and_pinning_one_is_saved() {
+        let mut value = serde_json::to_value(AppConfig::default()).expect("config serializes");
+        value.as_object_mut().expect("config is a json object").remove("pinned_soundpacks");
+        let restored: AppConfig = serde_json
+            ::from_value(value)
+            .expect("configs predating pinned_soundpacks must deserialize, not reset");
+        assert!(restored.pinned_soundpacks.is_empty());
+
+        let mut pinned = restored.clone();
+        pinned.pinned_soundpacks.push("keyboard/one".to_string());
+        assert!(!pinned.data_equals(&restored), "pinning must mark the config dirty");
+    }
+
+    /// A config from before the choice keeps muting Mood with the app, as
+    /// 3.5.4 did, and switching it off is saved.
+    #[test]
+    fn mute_mood_with_sounds_is_on_until_switched_off_and_is_saved() {
+        let mut value = serde_json::to_value(AppConfig::default()).expect("config serializes");
+        value.as_object_mut().expect("config is a json object").remove("mute_mood_with_sounds");
+        let restored: AppConfig = serde_json
+            ::from_value(value)
+            .expect("configs predating mute_mood_with_sounds must deserialize, not reset");
+        assert!(restored.mute_mood_with_sounds);
+
+        let mut toggled = restored.clone();
+        toggled.mute_mood_with_sounds = false;
+        assert!(!toggled.data_equals(&restored), "the toggle must mark the config dirty");
+    }
+
+    /// A config from before custom Mood sounds loads with none, and adding
+    /// one is saved.
+    #[test]
+    fn custom_mood_sounds_start_empty_and_adding_one_is_saved() {
+        let mut value = serde_json::to_value(AppConfig::default()).expect("config serializes");
+        value.as_object_mut().expect("config is a json object").remove("ambiance_custom_sounds");
+        let restored = parse_lenient(&value.to_string()).expect("an older config still loads");
+        assert!(restored.ambiance_custom_sounds.is_empty());
+
+        let mut added = restored.clone();
+        added.ambiance_custom_sounds.push(CustomMoodSound {
+            id: "custom-0123456789abcdef0123456789abcdef".to_string(),
+            name: "Lofi".to_string(),
+            file_name: "sound-0123456789abcdef0123456789abcdef.mp3".to_string(),
+        });
+        assert!(!added.data_equals(&restored), "adding a sound must mark the config dirty");
+    }
+
+    /// Pointing at another saved theme must be saved, or the app forgets
+    /// which theme is on screen as soon as it restarts.
+    #[test]
+    fn changing_the_active_theme_counts_as_a_change_worth_saving() {
+        let original = AppConfig::default();
+        let mut pointed = original.clone();
+        pointed.active_theme_id = Some("starter:retro-beige".to_string());
+        assert!(!pointed.data_equals(&original), "pointing at a theme must mark the config dirty");
+
+        let mut moved = pointed.clone();
+        moved.active_theme_id = Some("0b6f6a3e-4c1e-4d0b-9a55-2f0d0c1b7e11".to_string());
+        assert!(!moved.data_equals(&pointed), "pointing at another theme must mark the config dirty");
+    }
+
+    /// A config from before saved themes has no pointer, which means the
+    /// Default theme or a look not saved yet.
+    #[test]
+    fn an_old_config_loads_with_no_active_theme() {
+        let mut value = serde_json::to_value(AppConfig::default()).expect("config serializes");
+        let object = value.as_object_mut().expect("config is a json object");
+        object.remove("active_theme_id");
+        object.insert("enable_logo_customization".to_string(), serde_json::json!(true));
+
+        let restored = parse_lenient(&value.to_string()).expect("an old config must load");
+
+        assert_eq!(restored.active_theme_id, None);
+        assert!(restored.enable_logo_customization, "the rest of the config must be kept");
+    }
 
     /// The fix: re-read immediately before mutating, so the concurrent change
     /// is already present in the struct that gets written back.
@@ -740,6 +1043,111 @@ mod tests {
             !base.data_equals(&seen),
             "clearing a New badge must count as a change, or apply() rolls it back"
         );
+    }
+
+    /// Every setting must count as a change in `data_equals`, or
+    /// `config_writer::apply` judges a real edit equal and rolls it back. A
+    /// hand-written list of fields cannot promise that, so this walks the
+    /// serialized config instead: a field added later is covered without
+    /// anyone remembering to add it here.
+    #[test]
+    fn every_config_field_counts_as_a_change() {
+        use serde_json::{ json, Value };
+
+        /// Fields that only describe the document, which `data_equals` skips
+        /// on purpose.
+        const METADATA: [&str; 3] = ["version", "last_updated", "commit"];
+
+        let default = AppConfig::default();
+        let document = serde_json::to_value(&default).expect("config serializes");
+        let fields = document.as_object().expect("config is a json object");
+
+        let mut auto_update = document["auto_update"].clone();
+        auto_update["last_check"] = json!(1_700_000_000u64);
+
+        // Values the generic edit below cannot make: a `null`, an empty list
+        // or map has nothing to change, and a built-in theme's name cannot
+        // just grow a letter.
+        let overrides: HashMap<&str, Value> = HashMap::from([
+            ("language", json!("es")),
+            ("theme", json!({ "Custom": "my-colors" })),
+            ("selected_audio_device", json!("output_name:0b3a976597860826")),
+            ("soundpack_added_at", json!({ "keyboard/one": 1_700_000_000u64 })),
+            ("soundpacks_seen", json!(["keyboard/one"])),
+            ("pinned_soundpacks", json!(["keyboard/one"])),
+            ("enabled_keyboards", json!(["keyboard-1"])),
+            ("enabled_mice", json!(["mouse-1"])),
+            ("ambiance_active_sounds", json!({ "rain": 0.5 })),
+            (
+                "ambiance_custom_sounds",
+                json!([{ "id": "custom-0123456789abcdef0123456789abcdef", "name": "Lofi", "file_name": "sound-0123456789abcdef0123456789abcdef.mp3" }]),
+            ),
+            ("active_theme_id", json!("starter:retro-beige")),
+            ("auto_update", auto_update),
+        ]);
+
+        /// Another valid value of the same shape: a flipped bool, a number
+        /// plus one, a string with one more letter, or an object with its
+        /// first such leaf changed. `None` when there is nothing to change.
+        fn changed(value: &Value) -> Option<Value> {
+            match value {
+                Value::Bool(flag) => Some(Value::Bool(!flag)),
+                Value::Number(number) =>
+                    Some(
+                        if let Some(n) = number.as_u64() {
+                            json!(n + 1)
+                        } else if let Some(n) = number.as_i64() {
+                            json!(n + 1)
+                        } else {
+                            json!(number.as_f64()? + 1.0)
+                        }
+                    ),
+                Value::String(text) => Some(Value::String(format!("{}x", text))),
+                Value::Object(object) =>
+                    object.iter().find_map(|(key, leaf)| {
+                        let leaf = changed(leaf)?;
+                        let mut object = object.clone();
+                        object.insert(key.clone(), leaf);
+                        Some(Value::Object(object))
+                    }),
+                Value::Null | Value::Array(_) => None,
+            }
+        }
+
+        for key in overrides.keys() {
+            assert!(fields.contains_key(*key), "the override for '{}' names no config field", key);
+        }
+
+        for (key, value) in fields {
+            if METADATA.contains(&key.as_str()) {
+                continue;
+            }
+            let new_value = overrides
+                .get(key.as_str())
+                .cloned()
+                .or_else(|| changed(value))
+                .unwrap_or_else(|| panic!("'{}' has nothing to change: add an override for it", key));
+            assert_ne!(&new_value, value, "the override for '{}' must differ from the default", key);
+
+            let mut edited = document.clone();
+            edited[key.as_str()] = new_value.clone();
+            let config: AppConfig = serde_json
+                ::from_value(edited)
+                .unwrap_or_else(|e| panic!("the changed '{}' is not a valid value ({}): add an override for it", key, e));
+
+            let round_trip = serde_json::to_value(&config).expect("config serializes");
+            assert_eq!(
+                round_trip[key.as_str()],
+                new_value,
+                "the changed '{}' did not survive a round trip: add an override for it",
+                key
+            );
+            assert!(
+                !default.data_equals(&config),
+                "changing '{}' is not a change to data_equals, so config_writer would roll it back",
+                key
+            );
+        }
     }
 
     /// A device saved as `output_{index}` cannot be trusted: the index is a

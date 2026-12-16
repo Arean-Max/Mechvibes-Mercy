@@ -4,15 +4,60 @@ use crate::utils::constants::CSS_ID_PREFIX;
 use dioxus::document::eval;
 use dioxus::prelude::*;
 
-const FAVICON: Asset = asset!("/assets/icon.ico");
-const GLOBAL_STYLES_CSS: &str = include_str!("../../assets/style.css");
+// The favicon and the Lato faces are compiled into the binary and handed to
+// the webview as data URIs, not through `asset!()`. Release builds are plain
+// `cargo build` (see `scripts/build-windows-installer.ps1`), and only `dx` fills
+// in the path an `asset!()` resolves to: without it the URL is manganis's
+// placeholder text, the webview gets a 404, the icon is missing and every
+// label silently falls back to the system sans-serif.
+const FAVICON: &[u8] = include_bytes!("../../assets/icon.ico");
+// assets/style.css as build.rs prepared it for the target (lowered for the
+// older WebKit on macOS, unchanged elsewhere).
+const GLOBAL_STYLES_CSS: &str = include_str!(concat!(env!("OUT_DIR"), "/style.css"));
 
-// Font assets
-const LATO_REGULAR: Asset = asset!("/assets/fonts/Lato-Regular.ttf");
-const LATO_BOLD: Asset = asset!("/assets/fonts/Lato-Bold.ttf");
-const LATO_ITALIC: Asset = asset!("/assets/fonts/Lato-Italic.ttf");
-const LATO_BOLD_ITALIC: Asset = asset!("/assets/fonts/Lato-BoldItalic.ttf");
-const LATO_BLACK: Asset = asset!("/assets/fonts/Lato-Black.ttf");
+/// The Lato faces the app uses: (file contents, `font-weight`, `font-style`).
+const LATO_FACES: [(&[u8], u16, &str); 5] = [
+    (include_bytes!("../../assets/fonts/Lato-Regular.ttf"), 400, "normal"),
+    (include_bytes!("../../assets/fonts/Lato-Bold.ttf"), 700, "normal"),
+    (include_bytes!("../../assets/fonts/Lato-Italic.ttf"), 400, "italic"),
+    (include_bytes!("../../assets/fonts/Lato-BoldItalic.ttf"), 700, "italic"),
+    (include_bytes!("../../assets/fonts/Lato-Black.ttf"), 900, "normal"),
+];
+
+/// `bytes` as a base64 `data:` URI of type `mime`.
+fn data_uri(mime: &str, bytes: &[u8]) -> String {
+    use base64::Engine;
+    format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// The favicon as a `data:` URI, encoded once.
+fn favicon_uri() -> &'static str {
+    static URI: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| data_uri("image/x-icon", FAVICON));
+    &URI
+}
+
+/// The `@font-face` rules for every Lato face, encoded once.
+///
+/// Rendered as its own static `<style>` rather than inside the dynamic CSS
+/// below: the faces never change, and the dynamic CSS is re-sent to the webview
+/// on every theme or custom CSS change, which would ship ~500 KB of font data
+/// each time. The `body { font-family }` rule stays in the dynamic CSS so a
+/// user's custom CSS still comes after it and can override it, as before.
+fn lato_font_faces_css() -> &'static str {
+    static CSS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        LATO_FACES
+            .iter()
+            .map(|(bytes, weight, style)| {
+                format!(
+                    "@font-face {{ font-family: \"Lato\"; src: url(\"{}\") format(\"truetype\"); font-weight: {weight}; font-style: {style}; }}\n",
+                    data_uri("font/ttf", bytes)
+                )
+            })
+            .collect()
+    });
+    &CSS
+}
 
 #[component]
 pub fn Header() -> Element {
@@ -31,49 +76,9 @@ pub fn Header() -> Element {
     use_effect(move || {
         let custom_css = config().custom_css.clone();
 
-        // Create font-face declarations using Manganis assets
-        let font_css = format!(
-            r#"
-            @font-face {{
-                font-family: "Lato";
-                src: url("{}") format("truetype");
-                font-weight: 400;
-                font-style: normal;
-            }}
-            @font-face {{
-                font-family: "Lato";
-                src: url("{}") format("truetype");
-                font-weight: 700;
-                font-style: normal;
-            }}
-            @font-face {{
-                font-family: "Lato";
-                src: url("{}") format("truetype");
-                font-weight: 400;
-                font-style: italic;
-            }}
-            @font-face {{
-                font-family: "Lato";
-                src: url("{}") format("truetype");
-                font-weight: 700;
-                font-style: italic;
-            }}
-            @font-face {{
-                font-family: "Lato";
-                src: url("{}") format("truetype");
-                font-weight: 900;
-                font-style: normal;
-            }}
-            body {{
-                font-family: "Lato", sans-serif;
-            }}
-            "#,
-            LATO_REGULAR,
-            LATO_BOLD,
-            LATO_ITALIC,
-            LATO_BOLD_ITALIC,
-            LATO_BLACK
-        );
+        // The `@font-face` rules live in their own static `<style>` (see
+        // `lato_font_faces_css`); only the rule that applies them is here.
+        let font_css = "body { font-family: \"Lato\", sans-serif; }";
 
         // Get custom theme CSS if current theme is custom
         let custom_theme_css = if let Theme::Custom(theme_id) = &theme() {
@@ -116,11 +121,19 @@ body {
   background-color: oklch(21.15% 0.012 254.09);
 }
 
-/* Linux-specific: Force border-radius and box-shadow rendering with hardware acceleration */
-* {
-  -webkit-transform: translateZ(0);
-  transform: translateZ(0);
-}
+/* Linux-specific: Force border-radius and box-shadow rendering with hardware
+ * acceleration.
+ *
+ * There used to be a blanket `* { transform: translateZ(0) }` here. It is gone
+ * on purpose, and should not come back: a transform creates a stacking context,
+ * so applying it to * put every layout div in its own context and trapped the
+ * soundpack dropdown's z-index inside its ancestors'. Later sections then
+ * painted over the open list, and the fixed click-outside backdrop stopped
+ * covering the window because a transformed ancestor became its containing
+ * block. The !important radius and shadow overrides below are what actually
+ * fixed the Linux rendering; the blanket acceleration only cost. Compositor
+ * hints stay scoped to the components that need them, in the block at the end
+ * of this stylesheet. */
 
 /* Explicitly force rounded corners with vendor prefixes */
 .rounded-box {
@@ -210,6 +223,10 @@ body {
         injected_css.set(dynamic_css.clone());
 
         crate::debug_print!("🎨 Header: Injecting fonts and dynamic CSS");
+        // Handed over as a JSON string literal, which escapes every character
+        // that could end it. Theme CSS can come from a shared file, so it must
+        // never be able to close the string and run as script.
+        let css_literal = serde_json::to_string(&dynamic_css).unwrap_or_else(|_| "\"\"".to_string());
         let script = format!(
             r#"
               // Remove existing custom style if any
@@ -221,12 +238,12 @@ body {
               // Create new style element for dynamic CSS
               const style = document.createElement('style');
               style.id = '{}-custom-styles';
-              style.textContent = `{}`;
+              style.textContent = {};
               document.head.appendChild(style);
             "#,
             CSS_ID_PREFIX,
             CSS_ID_PREFIX,
-            dynamic_css.replace('`', r#"\`"#).replace("${", r#"\${"#)
+            css_literal
         );
 
         eval(&script);
@@ -234,9 +251,42 @@ body {
 
     rsx! {
       // prettier-ignore
-      document::Link { rel: "icon", r#type: "image/x-icon", href: FAVICON }
+      document::Link { rel: "icon", r#type: "image/x-icon", href: favicon_uri() }
 
       // Inline global styles since asset!() for CSS doesn't work in desktop apps
       style { dangerous_inner_html: GLOBAL_STYLES_CSS }
+      style { dangerous_inner_html: lato_font_faces_css() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+
+    fn decode(uri: &str, prefix: &str) -> Vec<u8> {
+        let encoded = uri
+            .strip_prefix(prefix)
+            .expect("must be a base64 data URI, not a file path");
+        base64::engine::general_purpose::STANDARD.decode(encoded).unwrap()
+    }
+
+    #[test]
+    fn favicon_is_an_inline_icon() {
+        assert_eq!(decode(favicon_uri(), "data:image/x-icon;base64,"), FAVICON);
+    }
+
+    #[test]
+    fn every_lato_face_is_inline() {
+        let css = lato_font_faces_css();
+        let uris: Vec<&str> = css
+            .split("url(\"")
+            .skip(1)
+            .map(|rest| &rest[..rest.find('"').unwrap()])
+            .collect();
+        assert_eq!(uris.len(), LATO_FACES.len());
+        for (uri, (bytes, _, _)) in uris.iter().zip(LATO_FACES) {
+            assert_eq!(decode(uri, "data:font/ttf;base64,"), bytes);
+        }
     }
 }

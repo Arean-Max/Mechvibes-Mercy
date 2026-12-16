@@ -27,6 +27,9 @@ pub struct CliArgs {
     pub headless: bool,
     /// Start with the window hidden (auto-start uses this).
     pub minimized: bool,
+    /// Draw the window without the GPU and without transparency, for this
+    /// run only (see `libs::safe_mode`).
+    pub safe_mode: bool,
     /// Session-only keyboard soundpack override. Never persisted.
     pub soundpack: Option<String>,
     /// Session-only mouse soundpack override. Never persisted.
@@ -58,6 +61,9 @@ pub fn parse<I>(args: I) -> CliArgs where I: IntoIterator<Item = OsString> {
             }
             Some("--minimized") => {
                 parsed.minimized = true;
+            }
+            Some(crate::libs::safe_mode::SAFE_MODE_ARG) => {
+                parsed.safe_mode = true;
             }
             Some(SOUNDPACK_ARG) => {
                 parsed.soundpack = take_value(&mut args);
@@ -114,7 +120,7 @@ mod tests {
     use super::*;
 
     fn args(items: &[&str]) -> Vec<OsString> {
-        std::iter::once("mechvibes-dx.exe")
+        std::iter::once("mechvibes.exe")
             .chain(items.iter().copied())
             .map(OsString::from)
             .collect()
@@ -190,6 +196,14 @@ mod tests {
     }
 
     #[test]
+    fn safe_mode_is_recognized_on_its_own() {
+        let parsed = parse(args(&[crate::libs::safe_mode::SAFE_MODE_ARG]));
+        assert!(parsed.safe_mode);
+        assert!(!parsed.headless && !parsed.minimized);
+        assert!(!parse(args(&[])).safe_mode, "a plain launch is not in safe mode");
+    }
+
+    #[test]
     fn non_unicode_arguments_do_not_panic() {
         // `std::env::args()` panics on these, which is why the parser takes
         // `OsString`. Reaching the end of this test is the assertion.
@@ -205,7 +219,7 @@ mod tests {
             OsString::from_vec(vec![0xff])
         };
 
-        let argv = vec![OsString::from("mechvibes-dx"), bad, OsString::from(HEADLESS_ARG)];
+        let argv = vec![OsString::from("mechvibes"), bad, OsString::from(HEADLESS_ARG)];
         assert!(parse(argv).headless);
     }
 

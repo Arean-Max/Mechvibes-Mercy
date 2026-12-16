@@ -4,6 +4,29 @@ use crate::utils::config_converter;
 use crate::utils::soundpack_validator::{ validate_soundpack_config, SoundpackValidationStatus };
 use std::fs;
 
+/// Converts the keyboard packs an older V1 conversion wrote again, from the V1
+/// configs kept next to them, so keys it read wrong play the pack's sound.
+/// Runs once per start, before any pack loads; a pack that is already up to
+/// date costs one file check.
+pub fn reconvert_outdated_v1_packs() {
+    let keyboard_dir = paths::soundpacks::get_custom_soundpacks_dir().join("keyboard");
+    let Ok(entries) = fs::read_dir(&keyboard_dir) else {
+        return;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let config_path = entry.path().join("config.json");
+        match config_converter::reconvert_outdated_v1_pack(&config_path) {
+            Ok(true) => {
+                crate::always_print!("🔧 Converted {} again with the fixed key codes", entry.path().display());
+            }
+            Ok(false) => {}
+            Err(e) => {
+                crate::always_eprint!("⚠️  Could not convert {} again: {}", entry.path().display(), e);
+            }
+        }
+    }
+}
+
 /// Load soundpack metadata from config.json
 pub fn load_soundpack_metadata(soundpack_id: &str) -> Result<SoundpackMetadata, String> {
     let config_path = paths::soundpacks::config_json(soundpack_id);
@@ -37,13 +60,13 @@ pub fn load_soundpack_metadata(soundpack_id: &str) -> Result<SoundpackMetadata, 
         // nor a working config. A backup that cannot be written means the
         // conversion is unrecoverable, so refuse to start it rather than
         // convert without a safety net.
-        let backup_path = format!("{}.v1.backup", config_path);
+        let backup_path = config_converter::v1_backup_path(std::path::Path::new(&config_path));
         if let Err(e) = fs::copy(&config_path, &backup_path) {
             return Err(
                 format!(
                     "Refusing to convert {}: could not back up its config to {}: {}",
                     soundpack_id,
-                    backup_path,
+                    backup_path.display(),
                     e
                 )
             );
@@ -75,37 +98,12 @@ pub fn load_soundpack_metadata(soundpack_id: &str) -> Result<SoundpackMetadata, 
         ::read_to_string(&config_path)
         .map_err(|e| format!("Failed to read config: {}", e))?;
 
-    let mut config: serde_json::Value = serde_json
+    // A "multi" pack (one file per key) is kept as it is: the engine combines
+    // its files in memory when it loads (`soundpack_loader::decode_multi_pack`),
+    // so the pack on disk stays one the editor can open again.
+    let config: serde_json::Value = serde_json
         ::from_str(&content)
         .map_err(|e| format!("Failed to parse config: {}", e))?;
-
-    // Check if this is V2 config with multi method and convert to single method
-    if let Some(definition_method) = config.get("definition_method").and_then(|v| v.as_str()) {
-        if definition_method == "multi" {
-            crate::always_print!("🔄 [CACHE DEBUG] Found V2 multi method config, converting to single method");
-            let soundpack_dir = paths::soundpacks::soundpack_dir(soundpack_id);
-
-            if
-                let Err(e) = config_converter::convert_v2_multi_to_single(
-                    &config_path,
-                    &soundpack_dir
-                )
-            {
-                crate::always_print!("❌ [CACHE DEBUG] Failed to convert multi to single: {}", e);
-                return Err(format!("Failed to convert multi to single method: {}", e));
-            }
-
-            // Re-read the converted config
-            let new_content = fs
-                ::read_to_string(&config_path)
-                .map_err(|e| format!("Failed to re-read converted config: {}", e))?;
-            config = serde_json
-                ::from_str(&new_content)
-                .map_err(|e| format!("Failed to parse converted config: {}", e))?;
-
-            crate::always_print!("✅ [CACHE DEBUG] Successfully converted to single method");
-        }
-    }
 
     // Debug: Check if config has audio_file field
     let audio_file = config.get("audio_file").and_then(|v| v.as_str());

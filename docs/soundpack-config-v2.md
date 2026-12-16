@@ -1,10 +1,10 @@
-# MechvibesDX Soundpack Config.json V2 Format
+# Mechvibes Soundpack Config.json V2 Format
 
-This guide describes the V2 soundpack format used by MechvibesDX. Use this to create, modify, or understand soundpack configurations.
+This guide describes the V2 soundpack format used by Mechvibes. Use this to create, modify, or understand soundpack configurations.
 
 ## Overview
 
-A soundpack is a folder containing audio files and a configuration file that defines which sounds play for each keyboard key or mouse button. MechvibesDX ships with curated bundled soundpacks (Cherry MX Black, Topre Purple, etc.) and supports importing custom packs.
+A soundpack is a folder containing audio files and a configuration file that defines which sounds play for each keyboard key or mouse button. Mechvibes ships with curated bundled soundpacks (Cherry MX Black, Topre Purple, etc.) and supports importing custom packs.
 
 ### Folder Layout
 
@@ -40,15 +40,11 @@ soundpacks/
 
 ### Required Fields
 
-These three fields are what the validator actually checks. A config missing any of them is rejected with a "Missing required V2 fields" error.
+These two fields are what the validator actually checks. A config missing either of them is rejected with a "Missing required V2 fields" error.
 
 #### `name` (string)
 Human-readable name displayed in the UI and settings.
 - Example: `"Cherry MX Black - ABS keycaps"`
-
-#### `author` (string)
-Pack creator name. Required: validation fails without it (the legacy spelling `m_author` is also accepted).
-- Example: `"Mechvibes"`, `"John Smith"`
 
 #### `definitions` or `defs` (object, required)
 A mapping of key names to their timing information. Both `"definitions"` and `"defs"` are accepted; use either.
@@ -61,24 +57,28 @@ Each key maps to an object with timing data:
 }
 ```
 
-For the `"single"` method, `timing` is an array of `[start_ms, end_ms]` pairs within the audio file:
-- Example: `[[45750.0, 45832.0], [45832.0, 45914.0]]` means two sound segments (for multiple keystroke variations)
+`timing` is an array of `[start_ms, end_ms]` pairs within the audio file (for `"multi"`, within the key's own file):
+- One segment, `[[45750.0, 45832.0]]`, plays when the key goes down. Releasing the key is silent.
+- Two segments, `[[45750.0, 45832.0], [45832.0, 45914.0]]`, play the first when the key goes down and the second when it comes up.
+- A key with more than two segments plays nothing (`lookup_timing` in `src/libs/audio/engine.rs`).
 - Milliseconds can be floats (e.g., `45750.0`)
-- The app picks a random segment on each keypress if multiple are provided
+
+A pack converted from the original Mechvibes (V1) gets one segment per key, because its clips were recorded as a single press. The app never cuts a clip into a press half and a release half. The bundled packs have two segments because their files were written that way.
 
 ### Playback Fields
 
 Not required by the validator, but a pack does not make sound without them.
 
 #### `audio_file` (string)
-Path to the main audio file (for the `"single"` method). Can be relative to the soundpack directory.
+Path to the main audio file. Can be relative to the soundpack directory.
 - Example: `"sound.ogg"`, `"./audio/click.wav"`
 - Supported formats: OGG, WAV, MP3, FLAC
-- Needed when `definition_method` is `"single"` (the normal case)
+- Needed when `definition_method` is `"single"`. In a `"multi"` pack it is optional: a key that names no file of its own plays from it.
 
 #### `definition_method` (string)
-How sounds are mapped to keys. In practice always `"single"`: all keys play segments from one main audio file, specified in `audio_file`.
-- If a pack uses `"multi"` (one file per key), the app automatically converts it to `"single"` on first load
+How sounds are mapped to keys:
+- `"single"`: every key plays a slice of one main audio file, named in `audio_file`.
+- `"multi"`: each key names its own file in its definition's `audio_file`. See [Multi packs](#multi-packs).
 
 ### Optional Fields
 
@@ -90,11 +90,16 @@ Unique identifier for the soundpack; alphanumeric characters, hyphens, and under
 #### `config_version` (string or number)
 Configuration format version. Should be `"2"` or `2` (both forms are accepted).
 - Default: treated as `2` when omitted and the structure is valid
-- A value above `2` makes the app report that the pack needs a newer MechvibesDX
+- A value above `2` makes the app report that the pack needs a newer Mechvibes
 
 #### `description` (string)
 Longer description of the soundpack (UI tooltip or details).
 - Example: `"Cherry MX Black switches with ABS keycaps"`
+
+#### `author` (string)
+Pack creator name. Not required: a pack without one is a valid V2 pack and the app shows the author line as `by N/A`. The legacy spelling `m_author` is also accepted.
+- Example: `"Mechvibes"`, `"John Smith"`
+- A pack converted from V1 has no `author`: V1 configs never named one and the format does not require it, so the conversion leaves the field out.
 
 #### `version` (string)
 Pack version in any format (e.g., `"1.0.0"`, `"2025-01-15"`).
@@ -146,6 +151,49 @@ Example:
   }
 }
 ```
+
+---
+
+## Library packs
+
+Packs published through the online library follow a few extra conventions on top of the V2 format. They are conventions between the library server, the web editor and the app, not rules the app enforces today: nothing in the app's Rust code looks for the `mv-` or `default-` prefixes yet (a search of `src/` finds no match). Each claim below about what the app does is tied to the code that does it.
+
+The machine-readable counterpart of this guide is [`soundpack-config-v2.schema.json`](./soundpack-config-v2.schema.json) (JSON Schema draft 2020-12). It describes what `src/utils/soundpack_validator.rs` accepts and nothing stricter, so a server can use it without rejecting a pack the app would load.
+
+### Reserved `id` prefixes
+
+| Prefix | Meaning |
+|--------|---------|
+| `mv-` | Issued by the library, in the form `mv-<32 hex>` (for example `mv-0123456789abcdef0123456789abcdef`). A pack you make yourself must not use it. |
+| `default-` | Reserved for the 14 bundled packs, which are published to the library as `default-<category>-<folder>` (for example `default-keyboard-cherrymx-black-abs`). These ids never come from user uploads. |
+
+- The app uses the config `id` as the install folder name under `<custom_soundpacks_dir>/<keyboard|mouse>/` (`install_into` in `src/utils/soundpack_installer.rs`). An id must therefore be a name every system can store as a folder: a single path component with no `/`, `\` or `:`, not `.` or `..`, none of `<>"|?*` or control characters, no trailing dot or space, and not a Windows device name such as `CON` or `NUL` (`is_portable_name` in `src/utils/soundpack_validator.rs`). Both reserved formats satisfy it.
+- When `id` is missing or blank the app mints `imported-<uuid>` (`resolve_soundpack_id` in `src/utils/soundpack_installer.rs`). A library pack always carries an id, so it never takes that path.
+- The 14 bundled packs are the folders under `soundpacks/keyboard` and `soundpacks/mouse`. The app registers them as `keyboard/<folder>` and `mouse/<folder>` (`BUILTIN_SOUNDPACKS` in `src/state/paths.rs`). Importing a pack whose `<type>/<id>` equals one of those is refused (`soundpack_conflict_at` in `src/utils/soundpack_installer.rs`). A `default-<category>-<folder>` id never equals `<type>/<folder>`, so a library copy of a bundled pack does not hit that refusal.
+
+### `version`
+
+For a library pack `version` is an integer written as a string (`"1"`, `"2"`, ...) and equals the `revision` the server holds for that pack. The server rewrites it on every publish.
+
+- Keep it a string. The validator reads `version` only when it is a JSON string and otherwise treats it as absent (`validate_soundpack_config` in `src/utils/soundpack_validator.rs`). The metadata loader does the same and falls back to `"1.0.0"` (`load_soundpack_metadata` in `src/utils/soundpack.rs`), so a bare number would show as `1.0.0`.
+- For an id starting with `mv-`, the app compares `version` as a number with the revision it is offered, both for an install link and for a ZIP imported by hand, and updates the installed copy only when the offer is newer (`config_revision` and `library_install_at` in `src/utils/soundpack_installer.rs`).
+
+### `author` and `author_url`
+
+- The server writes `author` when it publishes a library pack, replacing whatever the upload carried. The validator does not require it (`validate_v2_structure` in `src/utils/soundpack_validator.rs`): the documented schema requires `name` alone, and a V1 pack never had an author to give. The legacy `m_author` spelling is accepted too.
+- The server may also write `author_url`, a link to the author's profile. It is optional and informational.
+
+### Unknown fields
+
+The app ignores fields it does not know, so the server can add fields without breaking older releases. The pack is deserialized into `SoundPack` (`src/state/soundpack.rs`), which does not set `deny_unknown_fields`, so serde skips anything else. The metadata loader reads individual keys from the parsed JSON (`load_soundpack_metadata` in `src/utils/soundpack.rs`) and never rejects extras. `author_url` is one such field.
+
+One exception: converting a V1 pack rebuilds the config from a fixed list of fields (`convert_v1_to_v2` in `src/utils/config_converter.rs`), so unknown fields on a V1 pack are dropped by the conversion. Library packs are V2 and are not converted.
+
+### Editor behavior
+
+The web editor does not invent an `id` for a new pack. It keeps the `id` only when it imports a zip that already has one, so a published pack's zip still carries its `mv-` id after editing. This is an editor rule, not app code: a pack exported without an `id` is given `imported-<uuid>` by the app on import (`resolve_soundpack_id` in `src/utils/soundpack_installer.rs`).
+
+A library pack is created on the website from a zip the editor exported. The website issues the `mv-` id and, on every publish, writes the pack's `id`, `version`, `name`, `description`, `tags` and `author` into `config.json`, so those fields in an uploaded zip are only a starting point.
 
 ---
 
@@ -204,16 +252,67 @@ NumpadDecimal, NumpadEnter
 
 ### Mouse Keys
 
-Use these for mouse soundpacks (indicated by including them in `definitions`):
-```
-MouseLeft
-MouseRight
-MouseMiddle (if supported)
-Wheel*     (e.g., WheelUp, WheelDown - prefix for wheel events)
-Button*    (e.g., Button4, Button5 - extra mouse buttons)
+The engine understands these exact code strings, but which of them the app can
+actually capture depends on the platform:
+
+| Code | Emitted when | Captured on |
+|------|--------------|-------------|
+| `MouseLeft` | Left button press/release | Everywhere |
+| `MouseRight` | Right button press/release | Everywhere |
+| `MouseMiddle` | Middle (wheel) button press/release | Windows, Linux |
+| `MouseWheelUp` | Wheel scrolled up | Windows (since v3.5.0), and Linux under Wayland |
+| `MouseWheelDown` | Wheel scrolled down | Windows (since v3.5.0), and Linux under Wayland |
+| `Mouse4` | First extra button (usually Back) | Windows, and Linux under Wayland |
+| `Mouse5` | Second extra button (usually Forward) | Windows, and Linux under Wayland |
+| `Mouse6`, `Mouse7` | Further extra buttons, on mice that have them | Linux under Wayland |
+| `Mouse8` | Third extra button; on X11, the Back button | Linux |
+
+Three limits are worth knowing before you build a pack around these codes:
+
+- **macOS reports the left and right buttons only.** The other codes never reach
+  the engine there, whatever the pack defines.
+- **On X11 the extra buttons do not arrive as `Mouse4` or `Mouse5`.** rdev reads
+  X11 buttons 4 to 7 as wheel axes, so the side buttons reach it as unknown
+  codes: Back is reported as `Mouse8` and Forward is dropped. The `Mouse4` and
+  `Mouse5` pair comes from Wayland only.
+- **The wheel works on Windows (since v3.5.0) and on Linux under Wayland.** The
+  Windows Raw Input listener reports each vertical wheel step as a press-only
+  `MouseWheelUp`/`MouseWheelDown`; horizontal tilt is not reported. On X11 and
+  macOS the rdev branch that would report the wheel is commented out, so neither
+  forwards it: on macOS rdev does see the wheel, the app just does not act on
+  it. Touchpad scrolling on Linux is not covered either: two-finger scrolling is
+  synthesized by the compositor and produces no `REL_WHEEL` delta, so it makes
+  no sound.
+- **The wheel has no release.** Define it with a single timing window, which
+  plays on each step. The engine caps wheel sounds at one per 120 ms, shared by
+  both directions, so fast scrolling does not machine-gun the sound.
+
+**A mouse code a pack does not define produces no sound.** The app deliberately
+does not substitute another sound: a wheel that sounds like the left click is
+worse than silence. So a pack that wants wheel, wheel-click or extra-button
+sounds has to define them; a pack that defines only `MouseLeft`/`MouseRight`
+simply stays silent for the rest. The mouse pack picker on Home says so under
+the selected pack when it has no wheel sound. The built-in mouse packs define
+both wheel codes with a short slice of their own audio.
+
+Define a mouse sound by adding its timing entry to `definitions`:
+
+```json
+"definitions": {
+  "MouseLeft": { "timing": [[0, 100], [100, 200]] },
+  "MouseRight": { "timing": [[200, 300], [300, 400]] },
+  "MouseMiddle": { "timing": [[400, 500], [500, 600]] },
+  "MouseWheelUp": { "timing": [[600, 700]] }
+}
 ```
 
-The app auto-detects mouse packs by checking if key names start with `Mouse`, `Button`, or `Wheel`.
+Wheel codes are impulses: a scroll has no release event, so a single
+`[start, end]` pair is enough. The app rate-limits wheel sounds to one per
+120 ms, so a fast scroll cannot machine-gun the sound. Up and down share that
+limit.
+
+The app auto-detects mouse packs by checking if key names start with `Mouse`,
+`Button`, or `Wheel`.
 
 ---
 
@@ -351,15 +450,6 @@ The `name` field is not in the config. Add it:
 }
 ```
 
-#### "Missing required fields: author"
-The `author` field is missing. Add it:
-```json
-{
-  "author": "Your Name",
-  ...
-}
-```
-
 #### "Missing required fields: definitions"
 The `definitions` (or `defs`) field is empty or missing. Ensure at least one key is defined:
 ```json
@@ -392,8 +482,8 @@ The JSON syntax is invalid. Common issues:
 
 Use a JSON validator (e.g., [jsonlint.com](https://www.jsonlint.com)) to check syntax.
 
-#### "This soundpack requires a newer version of MechvibesDX"
-The `config_version` is higher than the app supports. Update MechvibesDX or downgrade the config version to `2`.
+#### "This soundpack requires a newer version of Mechvibes"
+The `config_version` is higher than the app supports. Update Mechvibes or downgrade the config version to `2`.
 
 #### "No audio files found in soundpack"
 For single-method packs, at least one audio file must be present in the soundpack folder. Check:
@@ -408,7 +498,7 @@ For single-method packs, at least one audio file must be present in the soundpac
    - Use an online JSON validator
 
 2. **Verify required fields exist**
-   - `name`, `author`, `definitions` (or `defs`), `definition_method`, `audio_file`
+   - `name`, `definitions` (or `defs`), `definition_method`, `audio_file`
 
 3. **Confirm audio file exists**
    - File must be in the soundpack folder
@@ -425,7 +515,7 @@ If timing values seem out of range:
 - **Too large:** Check if the audio file duration is actually shorter than the timing values. Use a media player to confirm file duration in milliseconds.
 - **Too small:** Timing values can be very precise (fractional milliseconds). This is normal.
 
-The app validates timing during load and logs warnings if a key's timing exceeds the audio file duration.
+In a `"single"` pack, a segment that runs past the end of the file is cut at the end of the file. In a `"multi"` pack it is cut at the end of the key's own file (see [Multi packs](#multi-packs)).
 
 ### No Sound on Certain Keys
 
@@ -446,11 +536,11 @@ The app validates timing during load and logs warnings if a key's timing exceeds
 
 ### Multiple Variants
 
-If you have multiple keystroke sound variations (e.g., a "press" and "release" sound in one file), list both in the timing array:
+If you recorded a separate "press" and "release" sound, list both in the timing array:
 ```json
 "KeyA": { "timing": [[0, 50], [50, 100]] }
 ```
-The app randomly picks one on each keystroke.
+The first plays when the key goes down, the second when it comes up.
 
 ### Audio File Format
 
@@ -470,7 +560,7 @@ All formats are resampled to the system audio output rate on load for optimal qu
 ### Testing
 
 Before sharing:
-1. Import into the app via Settings > Soundpacks > Import
+1. Import into the app: **Sound packs** > **Keyboard** or **Mouse** > **Add**
 2. Select for keyboard or mouse sounds
 3. Test multiple keys to verify timing is correct
 4. Check volume level (adjust `recommended_volume` if needed)
@@ -480,25 +570,26 @@ Before sharing:
 
 ## Advanced Topics
 
-### The "Multi" to "Single" Conversion
+### Multi packs
 
-If you have an older V2 pack with `"definition_method": "multi"`:
+A pack with `"definition_method": "multi"` gives each key its own file:
 
 ```json
 {
   "definition_method": "multi",
   "definitions": {
     "KeyA": { "audio_file": "a.ogg", "timing": [[0, 50]] },
-    "KeyB": { "audio_file": "b.ogg", "timing": [[0, 75]] }
+    "KeyB": { "audio_file": "b.ogg", "timing": [[0, 30], [30, 75]] }
   }
 }
 ```
 
-The app automatically converts this to single-method on first load:
-- All audio files are concatenated into one file
-- Timing values are adjusted to account for the concatenation offsets
-- The config is rewritten to single-method format
-- Original files are left untouched
+- Each key's `timing` is measured within its own file, and one or two segments work as described under [`timing`](#definitions-or-defs-object-required).
+- `timing` is optional here: a key without it plays its whole file.
+- A segment is cut at the end of the key's own file, so an end rounded up (or written as a large number to mean "the whole clip") never plays into the next file. A segment that starts past the end is dropped.
+- A key without `audio_file`, or with an empty one, plays from the pack's `audio_file`.
+- The app plays the pack as it is and never rewrites it. When the pack loads, it decodes each file and joins them in memory, using the most channels any file has and the output device's sample rate, so no file is downmixed or downsampled to match another (`decode_multi_pack` in `src/libs/audio/soundpack_loader.rs`).
+- A file that cannot be read is logged, and only the keys that use it stay silent.
 
 This is transparent; you do not need to do anything.
 
@@ -531,7 +622,8 @@ The app may add or modify these on load:
 
 ## See Also
 
-- [MechvibesDX README](../README.md#soundpacks) - Basic soundpack import and usage
+- [Mechvibes README](../README.md#soundpacks) - Basic soundpack import and usage
+- [Config JSON Schema](./soundpack-config-v2.schema.json) - Machine-readable description of the fields the validator accepts
 - [System Architecture](./system-architecture.md) - Audio engine and soundpack loading details
 - [W3C KeyboardEvent.code Spec](https://w3c.github.io/uievents-code/) - Full key naming reference
 

@@ -1,11 +1,11 @@
-# System Architecture — MechvibesDX
+# System Architecture — Mechvibes
 
 **Last Updated:** 2026-08-03 · **Version:** 0.7.0  
 **Status:** Reflects actual codebase post-Phase 3 (audio engine thread), Phase 6 (Windows input worker process), and Phase 7 (device watchdog removal, input injection filter, trace facility).
 
 ## Overview
 
-MechvibesDX is a mechanical keyboard sound simulator (Rust + Dioxus 0.7 desktop). The system captures keyboard and mouse input across three platforms (Windows, Linux, macOS), plays synthesized sounds via audio output, and provides a customizable UI with soundpack/theme management.
+Mechvibes is a mechanical keyboard sound simulator (Rust + Dioxus 0.7 desktop). The system captures keyboard and mouse input across three platforms (Windows, Linux, macOS), plays synthesized sounds via audio output, and provides a customizable UI with soundpack/theme management.
 
 The architecture prioritizes:
 1. **Low-latency audio**: Dedicated engine thread owns `OutputStream` (non-`Send` type) exclusively.
@@ -132,8 +132,12 @@ The architecture prioritizes:
 The automatic device-presence polling (1-second timer checking `has_output_device_named()`, auto-fallback on 2 strikes) was removed entirely. Reason: cpal's device enumeration costs hundreds of milliseconds per call, and running it on the engine loop (which also plays sound and emits UI events) stalled keystrokes by up to several seconds.
 
 **New behavior on device unplug:**
-- Unplugging the selected output device → app goes silent.
+- Unplugging the selected output device → app goes silent, Mood included.
 - Config keeps the selection; user manually reselects in Settings or restarts.
+- On Windows, `libs/audio_device_notifications.rs` listens for Core Audio endpoint notifications (MTA thread, render endpoints only, by the `{0.0.0.` ID prefix) and the resume power broadcast (hidden window). It collapses each burst into one `AudioCommand::OutputDevicesChanged`. The engine reopens its output only after a resume, when the console-role default changes while on System Default, or when the chosen device becomes active or goes away (matched by friendly name). So plugging the chosen device back in restores sound without polling.
+- Mood (`state/ambiance.rs`) is reopened only when the key-sound reopen succeeded, and in that path it never falls back to the default device.
+- The engine answers each `OutputDevicesChanged` with whether the reopen worked. After a resume or a new default, a failed reopen is retried by the notification worker (0.5, 1, 2, 4, 8 s), since the endpoint may not be ready yet and no later event would follow. The engine thread never sleeps for it.
+- A reopen reads the sample rate from the device it just opened and skips re-resampling the packs when the rate is unchanged.
 - Manual switching via `AudioCommand::SwitchDevice` is unaffected.
 - At startup, the saved device selection is attempted; if unavailable, falls back to system default (no startup-only fallback applies at runtime).
 
@@ -186,6 +190,7 @@ The automatic device-presence polling (1-second timer checking `has_output_devic
    - Decodes `RAWINPUT` structures and extracts key codes and device handles.
    - Memoizes device-ID lookups (one `InputDeviceManager::device_id_for_handle()` per device, not per keystroke).
    - Suppresses key-repeat events (held key produces one down + one up, not multiple downs).
+   - Runs a `WH_KEYBOARD_LL` hook on a thread of its own that only posts each key event to the listener window, so a listener blocked on the pipe never holds up the keyboard. Its one job: key-downs Windows keeps for its own shortcuts (Alt+Tab, Win+D) or for another app's `RegisterHotKey` never reach Raw Input, only their key-up does. A key event the hook saw with no Raw Input copy within 20 ms plays then, tagged with the last keyboard's device id (`HookKeys`). Releases are followed the same way, and a key still marked down whose last down is over 1.2 s old (Win+L, a remapper eating both halves) is taken as released, so its next press is never mistaken for auto-repeat.
    - **Filters injected keystrokes** (Phase 7): Drops keyboard events with NULL `hDevice` (software-injected via `SendInput`, e.g., Vietnamese IME Telex corrections like `dd→đ`). Preserves physical keys and mouse events. Filtering is transparent per-device and does not affect hotkey detection.
    - Does **NOT** filter by device or detect hotkey — config lives in the UI process.
 
@@ -211,15 +216,19 @@ M<TAB>{device_id}<TAB>{code}<TAB>down|up    # mouse
 
 **Key files:** `input_worker.rs:89-119` (injection filter), `rawinput_listener.rs`, `input_worker_host.rs`, `single_instance.rs`.
 
-#### Linux: evdev + X11/Wayland (In-Process)
+#### Linux: evdev, with rdev + device_query as the fallback (In-Process)
 
-**Default (X11):** `rdev` (global hook) + `device_query` (physical device tracking) in `input_listener.rs`.  
-**Wayland:** Also `rdev` (supported as of wayland-protocols).  
-**Fallback:** If user disables evdev or is on X11, uses rdev in-process.
+`bootstrap.rs` picks one source at startup, so nothing is reported twice:
 
-**Per-device (X11 only):** `evdev_input_listener.rs` reads from `/dev/input/event*` directly if user adds themselves to the `input` group.
+**Any device readable (`has_readable_input_device`):** `evdev_input_listener.rs` reads `/dev/input/event*` directly, on X11 and Wayland alike. That needs the user in the `input` group. One reader reports keys, the Ctrl+Alt+M hotkey, mouse buttons (`BTN_*`) and the wheel (`REL_WHEEL`), whether or not the app window has focus. `EventRouter` maps the events and holds the hotkey state across devices. The node list is rescanned every two seconds, so devices plugged in later are opened and unplugged ones dropped, releasing any modifier they held.
 
-**Key file:** `input_listener.rs`, `focused_input_listener.rs` (falls back to polling on focus change), `evdev_input_listener.rs`.
+**Nothing readable, X11:** `rdev` (XRecord) in `input_listener.rs` reports keys while the app is unfocused, plus mouse buttons and the hotkey; `device_query` in `focused_input_listener.rs` reports keys while it is focused. Neither opens `/dev/input`, so X11 works without the `input` group, but the wheel is not reported and devices plugged in later need a restart.
+
+**Nothing readable, Wayland:** keys stay silent until the user joins the `input` group. `rdev` covers the mouse, which it only hears over XWayland windows.
+
+No package grants `/dev/input` access (see `deployment-guide.md`), and there is no in-app warning yet when the devices can't be read (#124).
+
+**Key files:** `bootstrap.rs`, `evdev_input_listener.rs`, `input_listener.rs`, `focused_input_listener.rs`.
 
 #### macOS: rdev + device_query (In-Process)
 
@@ -280,7 +289,7 @@ For `definition_method: "multi"`, each sound can have its own audio file:
 1. **User action:** Drag-and-drop folder or select from soundpacks list.
 2. **Validation:** `SoundpackValidator` checks format and required files.
 3. **Load command:** UI sends `AudioCommand::LoadKeyboardPack { soundpack_id, ... }`.
-4. **Decode:** `soundpack_loader.rs` decodes the audio file(s) using `symphonia` (multi-codec: WAV, OGG, MP3).
+4. **Decode:** `soundpack_loader.rs` decodes the audio file(s) using `symphonia` (multi-codec: WAV, OGG, MP3). For a `"multi"` pack, `decode_multi_pack` decodes each key's file, joins them into one buffer at the most channels any file has and the device rate, and moves each key's timing to where its file sits, cut at the end of that file. The pack on disk is not rewritten.
 5. **Resample:** If file sample rate ≠ device sample rate, `rubato` resamples offline.
 6. **Store:** Decoded samples stored in `EngineState.keyboard_samples` as `Arc<Vec<f32>>`.
 7. **Report:** Engine sends `UiEvent::PackLoaded` back to UI (success or error).
@@ -293,7 +302,7 @@ For `definition_method: "multi"`, each sound can have its own audio file:
 
 ### AppConfig (Persistent)
 
-**Location:** `src/state/config.rs`, stored at `~/.local/share/mechvibes-dx/config.json` (Linux/macOS) or registry (Windows).
+**Location:** `src/state/config.rs`, stored at `~/.local/share/mechvibes/config.json` (Linux/macOS) or registry (Windows).
 
 **Key fields relevant to audio/input:**
 - `keyboard_soundpack`, `mouse_soundpack` — currently loaded pack IDs.
@@ -302,6 +311,17 @@ For `definition_method: "multi"`, each sound can have its own audio file:
 - `selected_audio_device` — device name (or `None` for system default).
 - `enabled_keyboards`, `enabled_mice` — device instance IDs for per-device filtering (Windows).
 - `ambiance_active_sounds` — sounds currently playing in ambiance player (HashMap key = sound_id).
+- `ambiance_custom_sounds` — sounds the user added to Mood. The files are copied into `mood_sounds/` in the writable data folder, named `sound-<32 hex of the SHA-256>.<ext>` (`src/utils/mood_sounds.rs`).
+- `language` — `Option<Language>` (`En` / `Zh` / `Es`). `None` follows the system language; see Languages below.
+
+### Languages (i18n)
+
+The language lives in the config, not in a global: `AppConfig::language`, where `None` means "follow the system" (and is also what a config written before the field means). The Settings selector writes `Some(...)` or `None`, and `i18n::resolve` turns either into the language actually in use.
+
+- **The catalog is embedded.** `src/i18n/` is a struct of `&'static str` per zone, with the three translations side by side in `src/i18n/catalog/`. No runtime files and no i18n crate — the only dependency added is `sys-locale`, for detection. A misspelled key at a call site does not compile, a key cannot exist in one language only, and nothing is allocated per render.
+- **Detection is two-layer.** `src/i18n/detect.rs` reads `LC_ALL` / `LC_MESSAGES` / `LANG` first, then asks the platform through `sys-locale` (preferred UI language on Windows, `NSLocale` on macOS, `setlocale` on Unix). The second layer is required, not a refinement: an app started from the Windows desktop or from Finder inherits no `LANG` at all. The answer is cached once by `system_language`, so a render never queries the OS. Telemetry keeps its own private copy of the environment read; that duplication is deliberate.
+- **Reactivity comes from the config signal.** `use_strings()` / `use_language()` read the config through `use_config` (`src/utils/config.rs`), so a language change re-renders the component tree. The tray is not a Dioxus component and cannot use the hooks: it resolves the catalog from the config and is re-labelled through `request_tray_update()` (`src/libs/tray_service.rs`).
+- **Hard rule:** never capture a translated value in a `use_memo`. A memo does not see the language change and freezes the first one.
 
 ### Channel Contracts
 
@@ -347,7 +367,7 @@ pub enum UiEvent {
     PackLoaded { is_keyboard: bool, result: Result<String, String> },
 }
 ```
-Note: `DeviceLost` was removed in Phase 7 (watchdog removal). On device unplug, the app goes silent with no event.
+Note: `DeviceLost` was removed in Phase 7 (watchdog removal). On device unplug, the app goes silent with no event. On Windows, the stream is reopened when the chosen device returns (see above), also with no UI event.
 
 ## Critical Design Decisions & Rationale
 
@@ -357,9 +377,11 @@ Note: `DeviceLost` was removed in Phase 7 (watchdog removal). On device unplug, 
 | **Windows worker process** | In-process Raw Input (Phase 4) | tao/wry's Raw Input registration conflicts with ours at the process level — empirically verified. Only solution is separate process. |
 | **Voice pool (Vec) not HashMap** | Keep per-key HashMap with hard eviction | HashMap `insert()` drops the old sink immediately → click/chop. Voice pool with soft fade-out over 10ms preserves tail. |
 | **Offline resampling (rubato)** | Real-time resampling (rodio default) | Offline sinc (higher quality) vs. real-time linear (faster, lower quality). Audio is the main product; offline is negligible cost at load time. |
-| **No device watchdog** | Previous design: 1s poll timer with auto-fallback | Polling cost hundreds of milliseconds per check, stalling keystrokes. User decision: go silent on unplug instead of polling. Manual switch (Settings) remains the only way to change devices. |
+| **No device polling watchdog** | Previous design: 1s poll timer with auto-fallback | Polling cost hundreds of milliseconds per check, stalling keystrokes. User decision: go silent on unplug instead of polling. On Windows, OS notifications reopen the stream when the chosen device returns or the default moves; elsewhere a manual switch (Settings) is needed. |
 | **No device config in worker** | Worker reads config directly | Config lives in UI (persistence, multi-process coordination). Pipe remains one-directional. Host applies filtering post-capture. |
 | **Ambiance on separate thread** | Ambiance sharing keyboard engine stream | Ambiance is long-lived (can play for minutes). Sharing a stream would mix device-switch logic. Separate `OutputStream` is cleaner; only downside is 2 audio threads. |
+| **Embedded typed catalog, no i18n crate** | `rust-i18n`, `dioxus-i18n`, Fluent with runtime bundles | A catalog crate falls back silently on a missing key; here the compiler refuses it. One file per zone (struct plus EN/ZH/ES) rather than runtime bundles: no file I/O, nothing allocated per render, and a key cannot exist in one language only. Cost: a new language touches the `zone!` macro and every zone file, not one new file. |
+| **Two-layer language detection** | POSIX environment only (`LC_ALL` / `LC_MESSAGES` / `LANG`) | A Windows app started from the desktop and a macOS app started from Finder inherit no `LANG`, so the environment alone would answer "unknown" on the platforms where most people launch the app from an icon. `sys-locale` asks the platform once the environment says nothing. |
 
 ## Startup Sequence
 
@@ -367,9 +389,9 @@ Note: `DeviceLost` was removed in Phase 7 (watchdog removal). On device unplug, 
    - If present, jump to `input_worker::run()` and exit process.
    - Never reached: worker doesn't know about Dioxus/tray/UI.
 
-2. **Single-instance guard:** Windows-only.
-   - Hash the current executable path + hash into a mutex name.
-   - If already acquired, print error and exit (another instance is running).
+2. **Single-instance guard:** Windows and Linux.
+   - Windows: hash the current executable path into a mutex name. Linux: an exclusive `flock` on a lock file.
+   - If already held, hand over any link or theme file, wake the running copy and exit (see Theme Import Path).
 
 3. **Input listeners start:** Spawn OS threads for rdev, device_query, evdev (platform-specific).
    - On Windows, supervisor in `input_worker_host.rs` spawns the worker process and reader thread.
@@ -382,6 +404,40 @@ Note: `DeviceLost` was removed in Phase 7 (watchdog removal). On device unplug, 
 5. **Dioxus webview launches:** UI runs, calls `use_context::<AudioContext>()` (facade over engine handle).
 
 6. **Ambiance player starts:** Separate `OutputStream`, separate thread, paused initially.
+
+## Theme Import Path
+
+Every theme goes on through one dialog, `ThemeImportModal` (`src/components/ui/theme_import_modal.rs`), mounted once at the root of the window, outside the area a theme colors. It takes requests from two streams in `src/utils/deep_link.rs`:
+
+- **Theme files:** the **Import** button, a file dropped on the window (`src/libs/ui.rs`), and a `.mvtheme` path or local `file://` URL from the command line (`classify_arg`). The file is read and checked off the window thread (`theme_share::open` in `spawn_blocking`).
+- **Library links:** `mechvibes://theme/<id>`. The theme is looked up and downloaded (`library_client`), its SHA-256 compared with the listed checksum, then checked with `theme_share::from_bytes` off the window thread.
+
+Either way the dialog lists the parts of the checked file, and `components::theme_share::put_on` puts on exactly that file: it saves the images of every part off the window thread, adds or updates the theme's card (see Saved Themes), and gives the config only the ticked parts. While the dialog is on a request a new one is ignored, and a result that arrives after Cancel is dropped. Format details and checks: `theme-file-format.md`.
+
+**From the OS (Windows, Linux):** a second launch with a link or theme file finds the running copy through `single_instance` (a named mutex on Windows, `single_instance_linux.rs` with a lock file and a Unix socket on Linux), leaves the text in a small file in the data folder (`deep_link::hand_over`), wakes the running copy and exits. The running copy shows its window and passes the text to `deliver_link`, which sends it to the right stream. Only the running copy reads the file. A launch that carries a link or theme file always shows the window, even with start minimized on.
+
+## Saved Themes
+
+A theme is the whole look (colors, logo, background), saved so the user can switch between looks without losing one. User-facing behavior: `theme-file-format.md`, section Saved themes.
+
+- **Store:** `src/state/saved_themes.rs`, the file `saved_themes.json` in the writable data folder. One copy in memory behind a lock; every change goes through `saved_themes::apply`, which writes the file atomically, and `generation()` tells the window when to show the list again (polled in `src/libs/ui.rs`, like the config). Entries are read one by one with the same checks as a theme file. An entry that fails is kept in the file as written, an entry the user did not change is written back byte for byte, and fields or keys a newer version added are kept. Only a missing file is an empty list: any other read error, or a `format` newer than this app knows, makes the store read-only for the session (a notice says so), so it is never written over. A file that is not a list at all is moved to `.corrupt` first.
+- **Ready-made themes:** `src/utils/starter_themes.rs`, built in from `assets/starter-themes/*.mvtheme` and read with the same checks as any theme file. They are never in the store; a pointer names them as `starter:<slug>`.
+- **Pointer:** `AppConfig::active_theme_id` names the card the look on screen belongs to (a saved theme id or `starter:<slug>`). `None` means the Default look or a look not saved yet. A pointer to a card that no longer exists counts as `None`.
+- **Sync** (`theme_library::sync_action`, carried out by `run_sync`): makes sure the look on screen is never lost. When the look differs from the card it points at, a theme of the user's own is updated in place, and any other card gets a new "<name> (my copy)", unless an identical card already exists, which is pointed at instead (so a crash between saving a copy and the pointer, an older version dropping the pointer, or Reset makes no duplicate). A look made by edits never points at another theme of the user's own, since the next edit would change that theme in place; it gets a copy of its own. A card, an import or a delete never goes ahead over a look that could not be saved. Colors whose palette went missing from `themes.json` are never saved: sync puts the palette back from the card's own CSS. A read-only store only lets sync point, not save.
+- **When sync runs:** at startup before the window (a 3.3 look of the user's own becomes "My theme"), before a card or an imported theme goes on, and after each burst of edits. Edits in Customize go through `use_look_editor` (`src/components/customize/look_editor.rs`): the config is written at once so the screen changes, and sync runs 300 ms after the last edit, so typing makes one copy with the last value.
+- **Putting a card on:** `apply_card` writes the whole card (`Look::write_to`: a part the card does not have is switched off, its settings kept) and the pointer, and records one step of Undo, pointer included. The import dialog differs on purpose: `apply_to_config` leaves a part the file does not have as the user has it. Settings "Reset to Defaults" goes through `apply_card` with the Default card, so the look from before is saved first.
+- **Colors** of a theme reach the header through `themes.json`, as in 3.3: a palette whose CSS on disk is exactly the theme's cleaned CSS is reused (`ThemesConfig::find_by_css`), otherwise a clean one is added. The palette of the card in use cannot be deleted in the Colors tab.
+
+### Clearing unused images
+
+The images folder (`custom_images`, in the system app data folder) is shared by every copy of Mechvibes on the machine: the installed app, a portable copy and a development build, each with its own data folder. `src/utils/custom_images.rs`:
+
+- Each copy lists the images it made itself in `owned-images.json` in its own data folder. `custom_images::save` adds an image only when that call created the file, never one that was already there, and saving an image this copy made counts as using it again.
+- About 2 minutes after startup, a thread sweeps once, unless the saved themes are read-only. It removes an image only when it is on this copy's list, named `img-<32 hex>.<ext>`, a plain file (never a link), and unused for 7 days counted from the first sweep that found it unused (not from the file's date).
+- "Used" means its name appears anywhere in the raw text of `config.json`, `saved_themes.json` or any `*.corrupt*` file in the data folder, so entries the app cannot read and fields of newer versions count. The text is read again right before removing. When the list or any of these files cannot be read, nothing is removed; a damaged list is moved to `.corrupt` and the copy owns no image until it saves a new one.
+- Saving and sweeping share one lock, so an image is never reused and removed at the same moment.
+
+Known limit: when two copies use the same image and only the copy that made it stops using it, that copy removes it after the 7 days. Importing the theme again in the other copy brings the image back.
 
 ## Error Handling & Fallbacks
 
@@ -452,7 +508,7 @@ Note: `DeviceLost` was removed in Phase 7 (watchdog removal). On device unplug, 
 | `src/state/config.rs` | Persistent configuration schema |
 | `src/state/soundpack.rs` | Soundpack metadata and definitions |
 | `src/state/ambiance.rs` | Ambiance player state and commands |
-| `.github/workflows/release.yml` | CI/CD: tag → build → installer → release |
+| `.github/workflows/ci.yml` | Build + test + package for Windows, Linux, macOS on PRs and pushes to `main`; drafts a release when a tag points at the built commit |
 
 ---
 

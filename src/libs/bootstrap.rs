@@ -7,8 +7,9 @@ use crossbeam_channel::Sender;
 /// up. Must be called after `spawn_engine`, so nothing sends into a channel
 /// with no receiver.
 ///
-/// `window_focused` is the shared focus flag the X11/macOS hybrid listeners
-/// consult to decide which of the two is authoritative. Headless has no
+/// `window_focused` is the shared focus flag the macOS hybrid listeners, and
+/// the X11 fallback used when evdev cannot read any device, consult to decide
+/// which of the two is authoritative. Headless has no
 /// window, so it passes a flag that is permanently false - "never focused" is
 /// exactly right there: it is the state in which the unfocused listener, the
 /// one that works without a window, is the one that reports.
@@ -32,31 +33,53 @@ pub fn start_input_capture_with_focus(
             .unwrap_or_else(|_| "x11".to_string());
         crate::debug_print!("🔍 Detected display server: {}", display_server);
 
-        if display_server == "wayland" {
-            // On Wayland, evdev reads the device nodes directly, so it works
-            // focused or not, and it carries hotkey detection with it.
-            crate::debug_print!("🎮 Starting evdev keyboard listener (Wayland mode)...");
-            crate::libs::evdev_input_listener::start_evdev_keyboard_listener(
-                keyboard_tx.clone(),
-                hotkey_tx.clone(),
-                window_focused.clone()
+        // One input source per session, picked once here, so no key or click
+        // is ever reported twice.
+        if crate::libs::evdev_input_listener::has_readable_input_device() {
+            // evdev reads the device nodes directly: no X server and no
+            // dependence on focus, the same on X11 and Wayland, and devices
+            // plugged in later are picked up. It covers keys, pointer buttons,
+            // the wheel and the hotkey, so nothing else runs beside it. On
+            // Wayland it is also the only way to hear clicks over
+            // Wayland-native windows: rdev's Linux listen() is X11 XRecord,
+            // which XWayland only feeds while one of its windows is under the
+            // pointer.
+            crate::debug_print!("🎮 Starting evdev input listener...");
+            crate::libs::evdev_input_listener::start_evdev_input_listener(
+                keyboard_tx,
+                mouse_tx,
+                hotkey_tx
             );
-
-            // rdev covers mouse only here. It is handed a permanently-focused
-            // flag so its keyboard branch stays quiet and cannot double every
-            // keystroke evdev already reported.
-            crate::debug_print!("🎮 Starting unified input listener for mouse events (Wayland mode)...");
+        } else if display_server == "wayland" {
+            // No readable device, so keys stay silent on Wayland until the
+            // user joins the `input` group. rdev still hears clicks over
+            // XWayland windows, so it covers the mouse, with a permanently
+            // focused flag that keeps its keyboard branch quiet.
+            crate::always_eprint!(
+                "⚠️ Cannot read /dev/input: keys stay silent on Wayland until you join the 'input' group (sudo usermod -a -G input $USER, then log out and back in)"
+            );
             let always_focused = std::sync::Arc::new(std::sync::Mutex::new(true));
-            start_unified_input_listener(keyboard_tx, mouse_tx, hotkey_tx, Some(always_focused));
+            start_unified_input_listener(
+                keyboard_tx,
+                mouse_tx,
+                hotkey_tx,
+                Some(always_focused),
+                None
+            );
         } else {
-            // X11: the hybrid. rdev handles keyboard while unfocused,
-            // device_query while focused.
+            // X11 without access to /dev/input: the older hybrid, which still
+            // works there. rdev handles keyboard while unfocused, device_query
+            // while focused.
+            crate::always_eprint!(
+                "ℹ️ Cannot read /dev/input, using the X11 listeners. Join the 'input' group to also pick up devices plugged in while the app runs."
+            );
             crate::debug_print!("🎮 Starting unified input listener (X11 mode - unfocused)...");
             start_unified_input_listener(
                 keyboard_tx.clone(),
                 mouse_tx,
                 hotkey_tx,
-                Some(window_focused.clone())
+                Some(window_focused.clone()),
+                None
             );
 
             crate::debug_print!("🎮 Starting focused keyboard listener (X11 mode - focused)...");
@@ -90,7 +113,8 @@ pub fn start_input_capture_with_focus(
                     fallback_keyboard_tx.clone(),
                     fallback_mouse_tx,
                     fallback_hotkey_tx,
-                    Some(fallback_focus.clone())
+                    Some(fallback_focus.clone()),
+                    None
                 );
                 start_focused_keyboard_listener(fallback_keyboard_tx, fallback_focus);
             })
@@ -109,7 +133,8 @@ pub fn start_input_capture_with_focus(
             keyboard_tx.clone(),
             mouse_tx,
             hotkey_tx,
-            Some(window_focused.clone())
+            Some(window_focused.clone()),
+            None
         );
 
         crate::debug_print!("🎮 Starting focused keyboard listener (focused)...");
@@ -137,6 +162,29 @@ pub fn start_input_capture(
 
 #[cfg(test)]
 mod tests {
+    /// Returns the text inside the parentheses of `function(...)` in `source`,
+    /// paren-balanced so nested calls such as `mouse_tx.clone()` survive.
+    fn call_arguments<'a>(source: &'a str, function: &str) -> &'a str {
+        let open = source
+            .find(&format!("{}(", function))
+            .unwrap_or_else(|| panic!("{} must be called", function));
+        let rest = &source[open + function.len() + 1..];
+        let mut depth = 1usize;
+        for (index, byte) in rest.bytes().enumerate() {
+            match byte {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &rest[..index];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("{} is not a closed call", function);
+    }
+
     /// Windows headless must never be routed through rdev as its primary
     /// listener. rdev's low-level hooks are what swallow dead keys and delay
     /// the second click of a double-click (phase 06); the Raw Input worker is
@@ -189,5 +237,83 @@ mod tests {
             headless_fn.contains("start_input_capture_with_focus("),
             "headless must not carry its own copy of the platform wiring"
         );
+    }
+
+    /// Linux runs one input source, picked once: evdev when a device can be
+    /// read, alone, with every channel, since it carries keys, clicks, the
+    /// wheel and the hotkey; the older listeners only when it cannot. Starting
+    /// both would play every keystroke twice.
+    ///
+    /// A source assertion because the real listeners need /dev/input or an X
+    /// server, neither of which a test run has.
+    #[test]
+    fn linux_runs_evdev_alone_or_the_older_listeners_never_both() {
+        const SOURCE: &str = include_str!("bootstrap.rs");
+        let runtime = SOURCE.split("#[cfg(test)]").next().expect("runtime code precedes tests");
+
+        let evdev_branch = runtime
+            .split("if crate::libs::evdev_input_listener::has_readable_input_device() {")
+            .nth(1)
+            .expect("Linux must ask whether evdev can read a device")
+            .split("} else if display_server == \"wayland\" {")
+            .next()
+            .expect("the evdev branch must end before the fallbacks");
+
+        let evdev_arguments = call_arguments(evdev_branch, "start_evdev_input_listener");
+        for channel in ["keyboard_tx", "mouse_tx", "hotkey_tx"] {
+            assert!(
+                evdev_arguments.contains(channel),
+                "evdev must be handed {channel}, got: {evdev_arguments}"
+            );
+        }
+        assert!(
+            !evdev_branch.contains("start_unified_input_listener") &&
+                !evdev_branch.contains("start_focused_keyboard_listener"),
+            "nothing may run beside evdev, or every key plays twice"
+        );
+
+        let wayland_fallback = runtime
+            .split("} else if display_server == \"wayland\" {")
+            .nth(1)
+            .expect("the Wayland fallback must exist")
+            .split("} else {")
+            .next()
+            .expect("the Wayland fallback must end before the X11 one");
+        let unified_arguments = call_arguments(wayland_fallback, "start_unified_input_listener");
+        assert!(
+            unified_arguments.contains("Some(always_focused)"),
+            "the Wayland fallback must keep rdev's keyboard branch quiet, got: {unified_arguments}"
+        );
+    }
+
+    /// Neither Windows nor macOS can be compiled by this suite: both branches
+    /// sit behind `cfg(target_os)`, so on Linux they are never built. CI does
+    /// cover both platforms - every leg of the packaging matrix runs
+    /// `scripts/ci-check.sh` - but a leg only proves that the platform builds
+    /// and that its own tests pass. It says nothing about what this branch hands
+    /// to the listener, so this guard is what pins that.
+    ///
+    /// Both must hand the unified listener `None` for the pointer gate. Neither
+    /// platform has /dev/input, so rdev is the mouse source there and there is no
+    /// evdev listener to hand the gate to - passing one by accident would either
+    /// silence the mouse or need a listener that does not exist. The X11 branch
+    /// says the same thing and is compiled here, so it needs no guard.
+    #[test]
+    fn the_platforms_without_evdev_must_pass_no_pointer_gate() {
+        const SOURCE: &str = include_str!("bootstrap.rs");
+        let runtime = SOURCE.split("#[cfg(test)]").next().expect("runtime code precedes tests");
+
+        for platform in ["windows", "macos"] {
+            let block = runtime
+                .split(&format!("#[cfg(target_os = \"{platform}\")]"))
+                .nth(1)
+                .unwrap_or_else(|| panic!("the {platform} branch must exist"));
+
+            let arguments = call_arguments(block, "start_unified_input_listener");
+            assert!(
+                arguments.trim_end().ends_with("None"),
+                "{platform} has no evdev listener, so it must pass None as the pointer gate, got: {arguments}"
+            );
+        }
     }
 }

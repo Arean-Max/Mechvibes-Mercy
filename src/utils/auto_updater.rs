@@ -81,14 +81,16 @@ impl Error for UpdateError {}
 /// Every variant is constructed on the platform it describes, but only one
 /// platform is ever compiled at a time - so on any given build the other
 /// variants look dead to the lint. That is the whole point of the type: the
-/// rules for all four are compiled, and tested, everywhere.
+/// rules for all of them are compiled, and tested, everywhere.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallKind {
     /// Windows, installed or portable: the `.exe` installer is the asset.
     Windows,
-    /// macOS: the `.dmg`.
-    MacOs,
+    /// macOS on Apple Silicon: the `arm64` `.dmg`.
+    MacOsAppleSilicon,
+    /// macOS on Intel: the `x86_64` `.dmg`.
+    MacOsIntel,
     /// Linux, running from a mounted AppImage.
     LinuxAppImage,
     /// Linux, anything else (a `.deb` install, or a build from source).
@@ -104,9 +106,13 @@ fn current_install_kind() -> InstallKind {
     {
         InstallKind::Windows
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     {
-        InstallKind::MacOs
+        InstallKind::MacOsIntel
+    }
+    #[cfg(all(target_os = "macos", not(target_arch = "x86_64")))]
+    {
+        InstallKind::MacOsAppleSilicon
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
@@ -131,10 +137,17 @@ fn asset_matches(kind: InstallKind, name: &str) -> bool {
         // Must contain "x64" and end in ".exe" - the same contract the release
         // pipeline asserts on (see release.yml).
         InstallKind::Windows => name.ends_with(".exe") && name.contains("x64"),
-        InstallKind::MacOs => name.ends_with(".dmg") || name.ends_with(".pkg"),
+        // Both DMGs ship in every release, so the architecture in the name
+        // decides, not which one the list happens to start with.
+        InstallKind::MacOsAppleSilicon => is_mac_package(name) && name.contains("arm64"),
+        InstallKind::MacOsIntel => is_mac_package(name) && name.contains("x86_64"),
         InstallKind::LinuxAppImage => name.ends_with(".appimage"),
         InstallKind::LinuxPackage => name.ends_with(".deb"),
     }
+}
+
+fn is_mac_package(name: &str) -> bool {
+    name.ends_with(".dmg") || name.ends_with(".pkg")
 }
 
 /// The download URL `kind` should be offered from `assets`, if any.
@@ -150,6 +163,40 @@ fn find_download_url_for(kind: InstallKind, assets: &[GitHubAsset]) -> Option<St
         .map(|asset| asset.browser_download_url.clone())
 }
 
+/// The tag at the end of a release page URL, such as `v3.5.6` from
+/// `https://github.com/owner/repo/releases/tag/v3.5.6`.
+fn tag_from_release_url(url: &str) -> Option<&str> {
+    let (_, tag) = url.split_once("/releases/tag/")?;
+    let tag = tag.split(['?', '#', '/']).next()?;
+    (!tag.is_empty()).then_some(tag)
+}
+
+/// The files of release `tag`, from the links in GitHub's `expanded_assets`
+/// page. Only links into this repository's own download folder for that tag
+/// count, so nothing else on the page can pose as an asset.
+fn assets_from_expanded_html(html: &str, tag: &str) -> Vec<GitHubAsset> {
+    let prefix = format!("/{}/{}/releases/download/{}/", REPO_OWNER, REPO_NAME, tag);
+    let mut assets: Vec<GitHubAsset> = Vec::new();
+    for link in html.split("href=\"").skip(1) {
+        let Some(path) = link.split('"').next() else {
+            continue;
+        };
+        let Some(name) = path.strip_prefix(&prefix) else {
+            continue;
+        };
+        if name.is_empty() || name.contains('/') || assets.iter().any(|a| a.name == name) {
+            continue;
+        }
+        assets.push(GitHubAsset {
+            name: name.to_string(),
+            browser_download_url: format!("https://github.com{}", path),
+            content_type: String::new(),
+            size: 0,
+        });
+    }
+    assets
+}
+
 pub struct AutoUpdater {
     pub current_version: String,
 }
@@ -161,12 +208,31 @@ impl AutoUpdater {
         }
     }
     pub async fn check_for_updates(&self) -> Result<UpdateInfo, UpdateError> {
+        match self.latest_release_from_api().await {
+            Ok(release) => self.update_info_for(&release),
+            Err(api_error) => {
+                // The API allows 60 requests an hour per IP address, and a VPN
+                // such as Cloudflare WARP or a shared office network puts many
+                // people behind one address, so it answers 403 long before any
+                // of them checks twice. The release pages have no such limit.
+                crate::always_print!(
+                    "Release API unavailable ({}), reading the release pages instead",
+                    api_error
+                );
+                self.latest_release_from_pages().await
+                    .map_err(|_| api_error)
+                    .and_then(|release| self.update_info_for(&release))
+            }
+        }
+    }
+
+    async fn latest_release_from_api(&self) -> Result<GitHubRelease, UpdateError> {
         let url = format!("https://api.github.com/repos/{}/{}/releases", REPO_OWNER, REPO_NAME);
 
         let client = reqwest::Client::new();
         let response = client
             .get(&url)
-            .header("User-Agent", format!("{}/{}", APP_NAME, self.current_version))
+            .header("User-Agent", self.user_agent())
             .send().await
             .map_err(|e| UpdateError::NetworkError(e.to_string()))?;
 
@@ -183,11 +249,65 @@ impl AutoUpdater {
         }
 
         // Find the latest release (excluding prereleases)
-        let latest_release = releases
-            .iter()
+        releases
+            .into_iter()
             .find(|release| !release.prerelease)
-            .ok_or(UpdateError::NotFound)?;
+            .ok_or(UpdateError::NotFound)
+    }
 
+    /// The latest release read from github.com itself rather than its API.
+    ///
+    /// `releases/latest` redirects to the newest release that is neither a
+    /// draft nor a prerelease, and `expanded_assets` lists that release's files.
+    /// Neither carries the notes or the date, which the API path has and the
+    /// update flow does not need.
+    async fn latest_release_from_pages(&self) -> Result<GitHubRelease, UpdateError> {
+        let client = reqwest::Client
+            ::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(self.user_agent())
+            .build()
+            .map_err(|e| UpdateError::NetworkError(e.to_string()))?;
+        let network = |e: reqwest::Error| UpdateError::NetworkError(e.to_string());
+
+        let latest = client
+            .get(format!("https://github.com/{}/{}/releases/latest", REPO_OWNER, REPO_NAME))
+            .send().await
+            .map_err(network)?;
+        let location = latest
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or(UpdateError::NotFound)?;
+        let tag = tag_from_release_url(location).ok_or(UpdateError::NotFound)?.to_string();
+
+        let assets_page = client
+            .get(
+                format!(
+                    "https://github.com/{}/{}/releases/expanded_assets/{}",
+                    REPO_OWNER,
+                    REPO_NAME,
+                    tag
+                )
+            )
+            .send().await
+            .map_err(network)?;
+        if !assets_page.status().is_success() {
+            return Err(UpdateError::NetworkError(format!("HTTP {}", assets_page.status())));
+        }
+        let html = assets_page.text().await.map_err(network)?;
+
+        Ok(GitHubRelease {
+            assets: assets_from_expanded_html(&html, &tag),
+            name: tag.clone(),
+            tag_name: tag,
+            body: String::new(),
+            published_at: String::new(),
+            prerelease: false,
+        })
+    }
+
+    fn update_info_for(&self, latest_release: &GitHubRelease) -> Result<UpdateInfo, UpdateError> {
         crate::always_print!(
             "Latest release: {} ({}), published at {}",
             latest_release.tag_name,
@@ -218,7 +338,9 @@ impl AutoUpdater {
             latest_version: latest_version.to_string(),
             update_available,
             download_url,
-            release_notes: Some(latest_release.body.clone()),
+            // Settings links to this, so it is the release page rather than the
+            // notes' markdown, as in `get_saved_update_info`.
+            release_notes: Some(AutoUpdater::releases_page_url(&latest_version.to_string())),
             published_at,
             is_prerelease: latest_release.prerelease,
         })
@@ -405,7 +527,7 @@ impl UpdateService {
     //         crate::always_print!("📥 Downloading update...");
 
     //         let temp_dir = std::env::temp_dir();
-    //         let default_filename = format!("mechvibes_dx_v{}.exe", update_info.latest_version);
+    //         let default_filename = format!("mechvibes_v{}.exe", update_info.latest_version);
     //         let filename = download_url.split('/').last().unwrap_or(&default_filename);
     //         let installer_path = temp_dir.join(filename);
 
@@ -961,6 +1083,63 @@ mod tests {
     }
 
     #[test]
+    fn the_tag_is_read_from_the_latest_release_redirect() {
+        assert_eq!(
+            tag_from_release_url("https://github.com/hainguyents13/mechvibes/releases/tag/v3.5.6"),
+            Some("v3.5.6")
+        );
+        assert_eq!(tag_from_release_url("https://github.com/o/r/releases/tag/v1.0.0?x=1"), Some("v1.0.0"));
+        // A repository with no release redirects to the release list instead.
+        assert_eq!(tag_from_release_url("https://github.com/o/r/releases"), None);
+        assert_eq!(tag_from_release_url("https://github.com/o/r/releases/tag/"), None);
+    }
+
+    /// Lines as GitHub's `expanded_assets` page serves them, source archives
+    /// included.
+    const EXPANDED_ASSETS: &str =
+        r#"
+          <a href="/hainguyents13/mechvibes/releases/download/v3.5.6/mechvibes-3.5.6-macos-arm64.dmg" rel="nofollow" data-turbo="false" class="wb-break-all">
+          <a href="/hainguyents13/mechvibes/releases/download/v3.5.6/mechvibes-3.5.6-macos-x86_64.dmg" rel="nofollow" data-turbo="false" class="wb-break-all">
+          <a href="/hainguyents13/mechvibes/releases/download/v3.5.6/Mechvibes-3.5.6-Setup-x64.exe" rel="nofollow" data-turbo="false" class="wb-break-all">
+          <a href="/hainguyents13/mechvibes/releases/download/v3.5.6/mechvibes-3.5.6-x86_64.AppImage" rel="nofollow" data-turbo="false" class="wb-break-all">
+          <a href="/hainguyents13/mechvibes/releases/download/v3.5.6/mechvibes_3.5.6_amd64.deb" rel="nofollow" data-turbo="false" class="wb-break-all">
+          <a href="/hainguyents13/mechvibes/releases/download/v3.5.6/SHA256SUMS.txt" rel="nofollow" data-turbo="false" class="wb-break-all">
+          <a href="/hainguyents13/mechvibes/archive/refs/tags/v3.5.6.zip" rel="nofollow" data-turbo="false" class="wb-break-all">
+          <a href="/someone-else/mechvibes/releases/download/v3.5.6/Evil-Setup-x64.exe" rel="nofollow">
+        "#;
+
+    #[test]
+    fn the_release_pages_give_each_platform_its_download() {
+        let assets = assets_from_expanded_html(EXPANDED_ASSETS, "v3.5.6");
+        let names: Vec<&str> = assets
+            .iter()
+            .map(|asset| asset.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "mechvibes-3.5.6-macos-arm64.dmg",
+                "mechvibes-3.5.6-macos-x86_64.dmg",
+                "Mechvibes-3.5.6-Setup-x64.exe",
+                "mechvibes-3.5.6-x86_64.AppImage",
+                "mechvibes_3.5.6_amd64.deb",
+                "SHA256SUMS.txt",
+            ]
+        );
+        assert_eq!(
+            find_download_url_for(InstallKind::Windows, &assets).as_deref(),
+            Some(
+                "https://github.com/hainguyents13/mechvibes/releases/download/v3.5.6/Mechvibes-3.5.6-Setup-x64.exe"
+            )
+        );
+    }
+
+    #[test]
+    fn links_to_another_tag_are_not_assets_of_this_release() {
+        assert!(assets_from_expanded_html(EXPANDED_ASSETS, "v3.5.5").is_empty());
+    }
+
+    #[test]
     fn releases_page_url_points_at_the_tag() {
         assert_eq!(
             AutoUpdater::releases_page_url("0.7.0"),
@@ -982,11 +1161,12 @@ mod tests {
     /// `assets[0]` fallback served .exe files to Linux and macOS.
     fn release_assets() -> Vec<GitHubAsset> {
         vec![
-            asset("MechvibesDX-0.7.0-Setup-x64.exe"),
+            asset("Mechvibes-0.7.0-Setup-x64.exe"),
             asset("SHA256SUMS.txt"),
-            asset("mechvibes-dx-0.7.0-macos-arm64-experimental.dmg"),
-            asset("mechvibes-dx-0.7.0-x86_64.AppImage"),
-            asset("mechvibes-dx_0.7.0_amd64.deb")
+            asset("mechvibes-0.7.0-macos-arm64.dmg"),
+            asset("mechvibes-0.7.0-macos-x86_64.dmg"),
+            asset("mechvibes-0.7.0-x86_64.AppImage"),
+            asset("mechvibes_0.7.0_amd64.deb")
         ]
     }
 
@@ -1022,20 +1202,24 @@ mod tests {
 
         assert_eq!(
             pick(InstallKind::Windows).as_deref(),
-            Some("https://example.com/MechvibesDX-0.7.0-Setup-x64.exe")
+            Some("https://example.com/Mechvibes-0.7.0-Setup-x64.exe")
         );
         assert_eq!(
-            pick(InstallKind::MacOs).as_deref(),
-            Some("https://example.com/mechvibes-dx-0.7.0-macos-arm64-experimental.dmg")
+            pick(InstallKind::MacOsAppleSilicon).as_deref(),
+            Some("https://example.com/mechvibes-0.7.0-macos-arm64.dmg")
+        );
+        assert_eq!(
+            pick(InstallKind::MacOsIntel).as_deref(),
+            Some("https://example.com/mechvibes-0.7.0-macos-x86_64.dmg")
         );
         assert_eq!(
             pick(InstallKind::LinuxAppImage).as_deref(),
-            Some("https://example.com/mechvibes-dx-0.7.0-x86_64.AppImage"),
+            Some("https://example.com/mechvibes-0.7.0-x86_64.AppImage"),
             "an AppImage user must be offered the next AppImage"
         );
         assert_eq!(
             pick(InstallKind::LinuxPackage).as_deref(),
-            Some("https://example.com/mechvibes-dx_0.7.0_amd64.deb"),
+            Some("https://example.com/mechvibes_0.7.0_amd64.deb"),
             "a .deb user must be offered the next .deb"
         );
     }
@@ -1074,7 +1258,8 @@ mod tests {
         let assets = release_assets();
         for (kind, expected_suffix) in [
             (InstallKind::Windows, ".exe"),
-            (InstallKind::MacOs, ".dmg"),
+            (InstallKind::MacOsAppleSilicon, ".dmg"),
+            (InstallKind::MacOsIntel, ".dmg"),
             (InstallKind::LinuxAppImage, ".appimage"),
             (InstallKind::LinuxPackage, ".deb"),
         ] {
@@ -1094,18 +1279,44 @@ mod tests {
     /// text file ahead of the DMG had it sorted first.
     #[test]
     fn the_macos_rule_does_not_match_the_readme_text_file() {
-        assert!(!asset_matches(InstallKind::MacOs, "readme-macos-0.7.0.txt"));
-        assert!(asset_matches(InstallKind::MacOs, "mechvibes-dx-0.7.0-macos-arm64-experimental.dmg"));
+        assert!(!asset_matches(InstallKind::MacOsAppleSilicon, "readme-macos-0.7.0.txt"));
+        assert!(!asset_matches(InstallKind::MacOsIntel, "readme-macos-0.7.0.txt"));
+        assert!(asset_matches(InstallKind::MacOsAppleSilicon, "mechvibes-0.7.0-macos-arm64.dmg"));
+    }
+
+    /// Each Mac is offered its own DMG whichever comes first in the release,
+    /// and a release from before the Intel build (arm64 only) offers an Intel
+    /// Mac nothing, so it falls back to the Releases page.
+    #[test]
+    fn each_mac_gets_the_dmg_for_its_architecture() {
+        let mut reversed = release_assets();
+        reversed.reverse();
+        for assets in [release_assets(), reversed] {
+            assert!(
+                find_download_url_for(InstallKind::MacOsAppleSilicon, &assets)
+                    .unwrap()
+                    .ends_with("macos-arm64.dmg")
+            );
+            assert!(
+                find_download_url_for(InstallKind::MacOsIntel, &assets)
+                    .unwrap()
+                    .ends_with("macos-x86_64.dmg")
+            );
+        }
+
+        let arm_only = vec![asset("mechvibes-3.4.0-macos-arm64.dmg")];
+        assert_eq!(find_download_url_for(InstallKind::MacOsIntel, &arm_only), None);
     }
 
     /// A release missing this kind's asset yields None, so the UI falls back to
     /// the Releases-page link instead of offering something unusable.
     #[test]
     fn a_kind_with_no_matching_asset_gets_nothing() {
-        let only_windows = vec![asset("MechvibesDX-0.7.0-Setup-x64.exe")];
+        let only_windows = vec![asset("Mechvibes-0.7.0-Setup-x64.exe")];
         assert_eq!(find_download_url_for(InstallKind::LinuxPackage, &only_windows), None);
         assert_eq!(find_download_url_for(InstallKind::LinuxAppImage, &only_windows), None);
-        assert_eq!(find_download_url_for(InstallKind::MacOs, &only_windows), None);
+        assert_eq!(find_download_url_for(InstallKind::MacOsAppleSilicon, &only_windows), None);
+        assert_eq!(find_download_url_for(InstallKind::MacOsIntel, &only_windows), None);
     }
 
     /// The regression that mattered: no platform may ever be handed a
@@ -1133,13 +1344,13 @@ mod tests {
             |name: &str| name.ends_with(".exe") && name.contains("x64");
 
         for name in [
-            "mechvibes-dx-0.7.0-macos-arm64-experimental.dmg",
-            "mechvibes-dx-0.7.0-macos-x86_64-experimental.dmg",
-            "mechvibes-dx_0.7.0_amd64.deb",
+            "mechvibes-0.7.0-macos-arm64.dmg",
+            "mechvibes-0.7.0-macos-x86_64.dmg",
+            "mechvibes_0.7.0_amd64.deb",
             // "x86_64" is x-8-6-_-6-4: the substring "x64" does not occur in
             // it, and the extension is not .exe either. Both halves of the
             // filter have to fail, and this asserts it rather than eyeballing.
-            "mechvibes-dx-0.7.0-x86_64.AppImage",
+            "mechvibes-0.7.0-x86_64.AppImage",
             "README-macos-0.7.0.txt",
             "SHA256SUMS.txt",
         ] {
@@ -1152,7 +1363,7 @@ mod tests {
 
         // The real installer must still match, otherwise the filter is simply
         // broken in the other direction.
-        assert!(windows_filter(&"MechvibesDX-0.7.0-Setup-x64.exe".to_lowercase()));
+        assert!(windows_filter(&"Mechvibes-0.7.0-Setup-x64.exe".to_lowercase()));
     }
 
     /// A release with no asset for this platform must yield None so the UI

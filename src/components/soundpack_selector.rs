@@ -1,9 +1,10 @@
+use crate::components::ui::PackCover;
 use crate::libs::audio::AudioContext;
 use crate::state::config::AppConfig;
 use crate::utils::config::use_config;
 use dioxus::prelude::*;
 use futures_timer::Delay;
-use lucide_dioxus::{ Check, ChevronDown, Keyboard, Mouse, Music, Search, Shuffle };
+use lucide_dioxus::{ Check, ChevronDown, Keyboard, Mouse, Search, Shuffle };
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,12 +34,14 @@ pub fn SoundpackSelector(props: SoundpackSelectorProps) -> Element {
 }
 
 /// Persists the chosen soundpack to config, then loads it into the audio
-/// engine asynchronously. Shared by the dropdown list and the randomize button.
-fn activate_soundpack(
+/// engine asynchronously. Shared by the dropdown list, the randomize button and
+/// the rows on the Sound packs page.
+pub(crate) fn activate_soundpack(
     soundpack_type: SelectorType,
     pack_id: String,
     audio_ctx: Arc<AudioContext>,
     update_config: Rc<dyn Fn(Box<dyn FnOnce(&mut AppConfig)>)>,
+    strings: &'static crate::i18n::Strings,
     mut error: Signal<String>,
     mut is_loading: Signal<bool>
 ) {
@@ -74,11 +77,11 @@ fn activate_soundpack(
             SelectorType::Mouse => { crate::libs::audio::load_mouse_soundpack(&audio_ctx, &pack_id) }
         };
         if let Err(e) = result {
-            let type_str = match soundpack_type {
-                SelectorType::Keyboard => "keyboard",
-                SelectorType::Mouse => "mouse",
+            let category = match soundpack_type {
+                SelectorType::Keyboard => strings.soundpacks.keyboard_noun,
+                SelectorType::Mouse => strings.soundpacks.mouse_noun,
             };
-            error.set(format!("Failed to load {} soundpack: {}", type_str, e));
+            error.set(crate::i18n::fill(strings.soundpacks.load_failed, &[&category, &e]));
         }
         is_loading.set(false);
     });
@@ -88,6 +91,18 @@ fn activate_soundpack(
 fn SoundpackDropdown(soundpack_type: SelectorType, icon: Element, label: String) -> Element {
     // Use audio context from the layout provider
     let audio_ctx: Arc<AudioContext> = use_context();
+
+    // The catalog, read at render time. `use_memo` would freeze the language.
+    let strings = crate::i18n::use_strings();
+    // The categories are prose here, not identifiers: the noun takes the form it
+    // has inside a sentence (lower-case in Spanish, un-inflected in Chinese).
+    let category = match soundpack_type {
+        SelectorType::Keyboard => strings.soundpacks.keyboard_noun,
+        SelectorType::Mouse => strings.soundpacks.mouse_noun,
+    };
+    let select_placeholder = crate::i18n::fill(strings.soundpacks.select_placeholder, &[&category]);
+    let search_placeholder = crate::i18n::fill(strings.soundpacks.search_hint, &[&category]);
+    let not_found_text = crate::i18n::fill(strings.soundpacks.not_found, &[&category]);
 
     // Use the new event-driven app state
     use crate::state::app::use_app_state;
@@ -119,6 +134,9 @@ fn SoundpackDropdown(soundpack_type: SelectorType, icon: Element, label: String)
     let filtered_soundpacks = use_memo(move || {
         let query = search_query().to_lowercase();
         let all_packs = soundpacks(); // Filter by type first
+        // Only the starred packs: the full list, with the stars, is on the
+        // Sound packs page.
+        let pinned = config().pinned_soundpacks;
         let type_filtered_packs: Vec<_> = all_packs
             .into_iter()
             .filter(|pack| {
@@ -128,6 +146,13 @@ fn SoundpackDropdown(soundpack_type: SelectorType, icon: Element, label: String)
                     SelectorType::Mouse =>
                         pack.soundpack_type == crate::state::soundpack::SoundpackType::Mouse,
                 }
+            })
+            .filter(|pack| {
+                crate::state::soundpack_library::is_starred(
+                    &pinned,
+                    crate::state::soundpack_library::builtin_pack_ids(),
+                    &pack.folder_path
+                )
             })
             .collect();
 
@@ -170,25 +195,17 @@ fn SoundpackDropdown(soundpack_type: SelectorType, icon: Element, label: String)
                 p.soundpack_type == crate::state::soundpack::SoundpackType::Mouse
             }
         })
-    }); // Get appropriate placeholder and search text based on type
-    let (placeholder_text, search_placeholder, not_found_text, no_soundpack_text) = match
-        soundpack_type
-    {
-        SelectorType::Keyboard =>
-            (
-                "Select a keyboard sound pack...",
-                "Search keyboard sound packs...",
-                "No keyboard sound packs found",
-                "No sound packs available",
-            ),
-        SelectorType::Mouse =>
-            (
-                "Select a mouse sound pack...",
-                "Search mouse sound packs...",
-                "No mouse sound packs found",
-                "No sound packs available",
-            ),
-    };
+    });
+
+    // The engine plays nothing for a wheel code a pack leaves undefined, so a
+    // mouse pack without one is silent on scroll. Saying so here answers the
+    // "scrolling makes no sound" question before it becomes a bug report.
+    let lacks_scroll_sound = use_memo(move || {
+        let current = current();
+        soundpack_type == SelectorType::Mouse &&
+            !current.is_empty() &&
+            crate::libs::audio::soundpack_loader::mouse_pack_has_wheel_sound(&current) == Some(false)
+    });
 
     // Check if there are any soundpacks available for this type
     let has_soundpacks = use_memo(move || {
@@ -204,9 +221,10 @@ fn SoundpackDropdown(soundpack_type: SelectorType, icon: Element, label: String)
             })
     });
 
-    // Packs of this type other than the active one — the pool the randomize
-    // button picks from
+    // The starred packs of this type other than the active one, the pool the
+    // randomize button picks from. Same packs as the list, whatever the search.
     let random_candidates = use_memo(move || {
+        let pinned = config().pinned_soundpacks;
         soundpacks()
             .into_iter()
             .filter(|pack| {
@@ -219,6 +237,13 @@ fn SoundpackDropdown(soundpack_type: SelectorType, icon: Element, label: String)
             })
             .map(|pack| pack.folder_path)
             .filter(|path| *path != current())
+            .filter(|path| {
+                crate::state::soundpack_library::is_starred(
+                    &pinned,
+                    crate::state::soundpack_library::builtin_pack_ids(),
+                    path
+                )
+            })
             .collect::<Vec<_>>()
     });
 
@@ -231,7 +256,7 @@ fn SoundpackDropdown(soundpack_type: SelectorType, icon: Element, label: String)
           }
           button {
             class: "btn btn-ghost btn-xs btn-circle",
-            title: "Pick a random sound pack",
+            title: "{strings.soundpacks.random_pack_title}",
             disabled: is_loading() || random_candidates.read().is_empty(),
             onclick: {
                 let audio_ctx = audio_ctx.clone();
@@ -247,6 +272,7 @@ fn SoundpackDropdown(soundpack_type: SelectorType, icon: Element, label: String)
                         pack_id,
                         audio_ctx.clone(),
                         update_config.clone(),
+                        strings,
                         error,
                         is_loading,
                     );
@@ -272,9 +298,9 @@ fn SoundpackDropdown(soundpack_type: SelectorType, icon: Element, label: String)
             },
             div { class: "flex items-center gap-3 flex-1 ",
               if !has_soundpacks() {
-                div { class: "text-base-content/50 text-sm", "{no_soundpack_text}" }
+                div { class: "text-base-content/50 text-sm", "{strings.soundpacks.no_soundpacks_available}" }
               } else if let Some(pack) = current_soundpack() {
-                div { class: "flex-shrink-0 overflow-hidden  w-11 h-11 bg-base-200 rounded-box flex items-center justify-center",
+                div { class: "flex-shrink-0 overflow-hidden  w-11 h-11 bg-base-200 rounded-lg flex items-center justify-center",
                   if is_loading() {
                     span { class: "loading loading-spinner loading-sm" }
                   } else {
@@ -285,10 +311,10 @@ fn SoundpackDropdown(soundpack_type: SelectorType, icon: Element, label: String)
                           src: "{icon}",
                         }
                       } else {
-                        Music { class: "w-5 h-5 text-base-content/50" }
+                        PackCover { name: pack.name.clone(), size: 44 }
                       }
                     } else {
-                      Music { class: "w-5 h-5 text-base-content/50" }
+                      PackCover { name: pack.name.clone(), size: 44 }
                     }
                   }
                 }
@@ -298,14 +324,14 @@ fn SoundpackDropdown(soundpack_type: SelectorType, icon: Element, label: String)
                   }
                   div { class: "text-xs font-normal truncate text-base-content/50",
                     if let Some(author) = &pack.author {
-                      "by {author}"
+                      {crate::i18n::fill(strings.soundpacks.by_author, &[author])}
                     } else {
-                      "by N/A"
+                      "{strings.soundpacks.by_unknown}"
                     }
                   }
                 }
               } else {
-                div { class: "text-base-content/50 text-sm", "{placeholder_text}" }
+                div { class: "text-base-content/50 text-sm", "{select_placeholder}" }
               }
             }
             ChevronDown {
@@ -369,13 +395,14 @@ fn SoundpackDropdown(soundpack_type: SelectorType, icon: Element, label: String)
                                   pack_id.clone(),
                                   audio_ctx.clone(),
                                   update_config.clone(),
+                                  strings,
                                   error,
                                   is_loading,
                               );
                           }
                       },
                       div { class: "flex items-center justify-between gap-3 ",
-                        div { class: "flex-shrink-0 w-8 h-8 rounded-box flex items-center justify-center bg-base-100 overflow-hidden relative",
+                        div { class: "flex-shrink-0 w-8 h-8 rounded-lg flex items-center justify-center bg-base-100 overflow-hidden relative",
                           if let Some(icon) = &pack.icon {
                             if !icon.is_empty() {
                               img {
@@ -383,10 +410,10 @@ fn SoundpackDropdown(soundpack_type: SelectorType, icon: Element, label: String)
                                 src: "{icon}",
                               }
                             } else {
-                              Music { class: "w-4 h-4 text-primary/50 bg-base-100" }
+                              PackCover { name: pack.name.clone(), size: 32 }
                             }
                           } else {
-                            Music { class: "w-4 h-4 text-primary/50 bg-base-100" }
+                            PackCover { name: pack.name.clone(), size: 32 }
                           }
                           if pack.folder_path == current() {
                             // Use folder_path for comparison
@@ -404,14 +431,14 @@ fn SoundpackDropdown(soundpack_type: SelectorType, icon: Element, label: String)
                                 &seen_soundpacks(),
                                 &pack.folder_path,
                             ) {
-                              span { class: "badge badge-primary badge-xs shrink-0 ml-0.5", "New" }
+                              span { class: "badge badge-primary badge-xs shrink-0 ml-0.5", "{strings.soundpacks.new_badge}" }
                             }
                           }
                           div { class: "text-xs font-normal line-clamp-1 text-base-content/50",
                             if let Some(author) = &pack.author {
-                              "by {author}"
+                              {crate::i18n::fill(strings.soundpacks.by_author, &[author])}
                             } else {
-                              "by N/A"
+                              "{strings.soundpacks.by_unknown}"
                             }
                           }
                         }
@@ -419,6 +446,9 @@ fn SoundpackDropdown(soundpack_type: SelectorType, icon: Element, label: String)
                     }
                   }
                 }
+              }
+              div { class: "px-4 py-2 border-t border-base-300 text-xs text-base-content/50",
+                "{strings.soundpacks.starred_hint}"
               }
             }
           }
@@ -434,6 +464,10 @@ fn SoundpackDropdown(soundpack_type: SelectorType, icon: Element, label: String)
           }
         }
 
+        if lacks_scroll_sound() && !is_loading() {
+          div { class: "text-xs text-base-content/50 mt-1", "{strings.soundpacks.no_scroll_sound}" }
+        }
+
         // Error display
         if !error().is_empty() {
           div { class: "text-xs text-error mt-1", "{error}" }
@@ -446,10 +480,11 @@ fn SoundpackDropdown(soundpack_type: SelectorType, icon: Element, label: String)
 
 #[component]
 pub fn KeyboardSoundpackSelector() -> Element {
+    let strings = crate::i18n::use_strings();
     rsx! {
         SoundpackSelector {
             soundpack_type: SelectorType::Keyboard,
-            label: "Keyboard".to_string(),
+            label: strings.soundpacks.keyboard_label.to_string(),
             icon: rsx! {
                 Keyboard { class: "w-4 h-4" }
             },
@@ -459,10 +494,11 @@ pub fn KeyboardSoundpackSelector() -> Element {
 
 #[component]
 pub fn MouseSoundpackSelector() -> Element {
+    let strings = crate::i18n::use_strings();
     rsx! {
         SoundpackSelector {
             soundpack_type: SelectorType::Mouse,
-            label: "Mouse".to_string(),
+            label: strings.soundpacks.mouse_label.to_string(),
             icon: rsx! {
                 Mouse { class: "w-4 h-4" }
             },
